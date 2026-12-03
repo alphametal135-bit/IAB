@@ -11,6 +11,7 @@ import argparse
 import csv
 import difflib
 import functools
+import hashlib
 import hmac
 import io
 import json
@@ -38,7 +39,7 @@ except ImportError:
 # ======================================================================
 # 1. CONFIGURATION & CONSTANTS
 # ======================================================================
-APP_NAME = "IAB Trace"
+APP_NAME = "IAB aero"
 VERSION = "1.0.0"
 try:
     BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -74,17 +75,19 @@ PROOF_TYPES = ["SIGNATURE", "ID_CHECK", "OTP"]
 
 PERMS = ["case.view", "case.create", "case.edit", "case.close", "found.view", "found.create", "found.edit",
          "match.run", "match.review", "event.add", "msg.view", "msg.send", "delivery.view", "delivery.manage",
-         "report.view", "export", "audit.view", "user.manage", "refdata.manage", "demo.load"]
-_VIEW = {"case.view", "found.view", "msg.view", "delivery.view", "report.view"}
+         "report.view", "export", "audit.view", "user.manage", "refdata.manage", "demo.load",
+         "airline.view", "airline.manage", "airline.delete", "activity.team", "activity.all", "activity.manage"]
+_VIEW = {"case.view", "found.view", "msg.view", "delivery.view", "report.view", "airline.view"}
 ROLE_PERMS = {
     "Administrator": set(PERMS),
-    "Supervisor": set(PERMS) - {"user.manage", "refdata.manage", "demo.load", "audit.view"},
+    "Supervisor": set(PERMS) - {"user.manage", "refdata.manage", "demo.load", "audit.view", "airline.manage", "airline.delete",
+                                  "activity.all", "activity.manage"},
     "Baggage Agent": {"case.view", "case.create", "case.edit", "found.view", "found.create", "found.edit",
                       "match.run", "match.review", "event.add", "msg.view", "msg.send", "delivery.view",
-                      "delivery.manage", "report.view"},
+                      "delivery.manage", "report.view", "airline.view"},
     "Station Agent": {"case.view", "case.create", "found.view", "found.create", "event.add", "msg.view",
-                      "msg.send", "delivery.view"},
-    "Auditor": _VIEW | {"audit.view", "export"},
+                      "msg.send", "delivery.view", "airline.view"},
+    "Auditor": _VIEW | {"audit.view", "export", "activity.all"},
 }
 
 AIRLINES = [
@@ -349,14 +352,48 @@ def hash_pw(pw):
     return generate_password_hash(pw, method=PBKDF2_METHOD)
 
 
+WORK_SQL = """
+CREATE TABLE IF NOT EXISTS work_sessions(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, username TEXT NOT NULL DEFAULT '',
+  station TEXT NOT NULL DEFAULT '', started_at TEXT NOT NULL, last_activity_at TEXT NOT NULL, ended_at TEXT, end_reason TEXT,
+  active_seconds INTEGER NOT NULL DEFAULT 0, idle_seconds INTEGER NOT NULL DEFAULT 0, ops INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS ix_ws_user ON work_sessions(user_id, started_at);
+CREATE INDEX IF NOT EXISTS ix_audit_user ON audit_logs(user_id, created_at);
+CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit_logs
+  BEGIN SELECT RAISE(ABORT, 'audit log is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS audit_no_delete BEFORE DELETE ON audit_logs
+  WHEN COALESCE((SELECT value FROM settings WHERE key='audit_purge'),'0')<>'1'
+  BEGIN SELECT RAISE(ABORT, 'audit log is append-only'); END;
+"""
+
+
+def migrate(c):
+    """Additive, idempotent upgrades: airline management fields, richer audit trail, work sessions."""
+    for tbl, cols in (
+        ("airlines", (("phone", "TEXT NOT NULL DEFAULT ''"), ("email", "TEXT NOT NULL DEFAULT ''"),
+                      ("status", "TEXT NOT NULL DEFAULT 'ACTIVE'"), ("created_at", "TEXT"), ("created_by", "INTEGER"),
+                      ("created_by_name", "TEXT NOT NULL DEFAULT ''"), ("updated_at", "TEXT"))),
+        ("audit_logs", (("station", "TEXT NOT NULL DEFAULT ''"), ("section", "TEXT NOT NULL DEFAULT ''"),
+                        ("role", "TEXT NOT NULL DEFAULT ''"), ("result", "TEXT NOT NULL DEFAULT 'OK'"),
+                        ("old_value", "TEXT"), ("new_value", "TEXT"), ("prev_hash", "TEXT NOT NULL DEFAULT ''"),
+                        ("row_hash", "TEXT NOT NULL DEFAULT ''")))):
+        have = {r[1] for r in c.execute("PRAGMA table_info(%s)" % tbl)}
+        for name, ddl in cols:
+            if name not in have:
+                c.execute("ALTER TABLE %s ADD COLUMN %s %s" % (tbl, name, ddl))
+    c.executescript(WORK_SQL)
+
+
 def init_db():
     """Create the database, all tables, reference data and the signing key."""
     c = raw_connect()
     try:
         c.executescript(SCHEMA)
+        migrate(c)
         c.execute("BEGIN")
         c.executemany("INSERT OR IGNORE INTO airlines(iata_code,name,country) VALUES(?,?,?)", AIRLINES)
         c.executemany("INSERT OR IGNORE INTO airports(iata_code,name,city,country) VALUES(?,?,?,?)", AIRPORTS)
+        c.execute("UPDATE airlines SET created_at=COALESCE(created_at, ?), created_by_name=CASE WHEN created_by_name='' THEN 'System' ELSE created_by_name END", (now(),))
         row = c.execute("SELECT value FROM settings WHERE key='secret_key'").fetchone()
         if row:
             key = row[0]
@@ -511,11 +548,14 @@ def api(rule, methods=("GET",), perm=None, public=False):
                     if not u:
                         return jerr("Authentication required", "يجب تسجيل الدخول", 401)
                     if perm and not has_perm(u, perm):
+                        log_fail("Permission denied")
                         return jerr("Permission denied", "ليست لديك صلاحية لهذا الإجراء", 403)
                     if request.method not in ("GET", "HEAD") and not csrf_ok():
                         return jerr("Invalid CSRF token - reload the page", "رمز الحماية غير صالح - أعد تحميل الصفحة", 403)
+                    touch_activity(u)
                 return fn(*a, **kw)
             except ApiError as e:
+                log_fail(e.en)
                 return jerr(e.en, e.ar, e.status, e.field)
             except sqlite3.IntegrityError as e:
                 app.logger.warning("integrity error: %s", e)
@@ -531,11 +571,46 @@ def api(rule, methods=("GET",), perm=None, public=False):
     return deco
 
 
-def audit(action, entity="", entity_id=None, details="", user=None):
+SECTIONS = {"case": "cases", "found": "found bags", "match": "matching", "delivery": "deliveries", "user": "users",
+            "airline": "airlines", "airport": "reference data", "message": "messages", "system": "system"}
+
+
+def audit_hash(r):
+    parts = [r.get("prev_hash") or "", r.get("user_id"), r.get("username"), r.get("action"), r.get("entity"), r.get("entity_id"),
+             r.get("details"), r.get("ip"), r.get("created_at"), r.get("station"), r.get("section"), r.get("role"),
+             r.get("result"), r.get("old_value") or "", r.get("new_value") or ""]
+    return hashlib.sha256("|".join("" if x is None else str(x) for x in parts).encode("utf-8")).hexdigest()
+
+
+def audit(action, entity="", entity_id=None, details="", user=None, old=None, new=None, result="OK", section=None):
+    """Append-only, hash-chained audit record (who / what / where / when / result / before-after)."""
     u = user or (current_user() if has_request_context() else None)
-    ex("INSERT INTO audit_logs(user_id,username,action,entity,entity_id,details,ip,created_at) VALUES(?,?,?,?,?,?,?,?)",
-       (u["id"] if u else None, u["username"] if u else "-", action, entity, entity_id,
-        str(details)[:1500], client_ip(), now()))
+    c = get_db()
+    own = not c.in_transaction
+    if own:
+        c.execute("BEGIN IMMEDIATE")
+    try:
+        prev = c.execute("SELECT row_hash FROM audit_logs ORDER BY id DESC LIMIT 1").fetchone()
+        row = {"prev_hash": prev[0] if prev else "", "user_id": u["id"] if u and u.get("id") else None,
+               "username": u["username"] if u else "-", "action": action, "entity": entity, "entity_id": entity_id,
+               "details": str(details)[:1500], "ip": client_ip(), "created_at": now(),
+               "station": (u.get("station_code") or "") if u else "",
+               "section": section or SECTIONS.get(entity) or entity or ("auth" if action.startswith("LOGIN") or action == "LOGOUT" else "system"),
+               "role": u.get("role", "") if u else "", "result": result,
+               "old_value": json.dumps(redact(old), ensure_ascii=False, sort_keys=True, default=str) if old else None,
+               "new_value": json.dumps(redact(new), ensure_ascii=False, sort_keys=True, default=str) if new else None}
+        row["row_hash"] = audit_hash(row)
+        cols = list(row)
+        c.execute("INSERT INTO audit_logs(%s) VALUES(%s)" % (",".join(cols), ",".join("?" * len(cols))), [row[k] for k in cols])
+        if row["user_id"] and result == "OK" and has_request_context() and session.get("wsid") and action not in ("LOGIN", "LOGOUT"):
+            c.execute("UPDATE work_sessions SET ops=ops+1 WHERE id=?", (session["wsid"],))
+    except BaseException:
+        if own:
+            c.execute("ROLLBACK")
+        raise
+    else:
+        if own:
+            c.execute("COMMIT")
 
 
 @app.after_request
@@ -619,7 +694,9 @@ def airline_id(code, field, required=True):
         if required:
             raise ApiError("Airline is required", "شركة الطيران مطلوبة", field=field)
         return None
-    row = q1("SELECT id FROM airlines WHERE iata_code=?", (code,))
+    row = q1("SELECT id, status FROM airlines WHERE iata_code=?", (code,))
+    if row and row["status"] == "SUSPENDED" and row["id"] != getattr(g, "_keep_airline", None):
+        raise ApiError("Airline is suspended: " + code, "شركة الطيران موقوفة: " + code, field=field)
     if not row:
         raise ApiError("Unknown airline: " + code, "شركة طيران غير معروفة: " + code, field=field)
     return row["id"]
@@ -1189,6 +1266,7 @@ def api_login():
     with tx():
         ex("UPDATE users SET last_login=? WHERE id=?", (now(), u["id"]))
         audit("LOGIN", "user", u["id"], "", u)
+        start_work_session(u)
     return jsonify(user=public_user(u), csrf=session["csrf"])
 
 
@@ -1196,6 +1274,7 @@ def api_login():
 def api_logout():
     with tx():
         audit("LOGOUT", "user", current_user()["id"])
+        end_work_session("LOGOUT")
     session.clear()
     return jsonify(ok=True)
 
@@ -1216,7 +1295,7 @@ def api_change_password():
 @api("/api/meta")
 def api_meta():
     return jsonify(
-        airlines=q("SELECT id, iata_code, name, country FROM airlines ORDER BY iata_code"),
+        airlines=q("SELECT id, iata_code, name, country, status FROM airlines ORDER BY iata_code"),
         airports=q("SELECT id, iata_code, name, city, country FROM airports ORDER BY iata_code"),
         enums={"case_types": CASE_TYPES, "statuses": CASE_STATUSES, "priorities": PRIORITIES, "bag_types": BAG_TYPES,
                "bag_sizes": BAG_SIZES, "events": EVENT_TYPES, "manual_events": MANUAL_EVENTS,
@@ -1431,9 +1510,12 @@ def api_case_update(cid):
         raise ApiError("Delivered or closed cases cannot be edited", "لا يمكن تعديل بلاغ مُسلَّم أو مغلق", 409)
     d = body()
     d["case_type"], d["station"] = case["case_type"], case["station_code"]
+    _pr = q1("SELECT airline_id FROM passengers WHERE id=?", (case["passenger_id"],))
+    g._keep_airline = _pr["airline_id"] if _pr else None
     c = clean_case(d, u)
     pa = c["passenger"]
     with tx():
+        _old = snap_case(cid)
         ex("UPDATE passengers SET full_name=?,phone=?,email=?,booking_ref=?,ticket_number=?,airline_id=? WHERE id=?",
            (pa["full_name"], pa["phone"], pa["email"], pa["booking_ref"], pa["ticket_number"], pa["airline_id"], case["passenger_id"]))
         fid = get_or_create_flight(c["flight"], pa["airline_id"])
@@ -1452,7 +1534,8 @@ def api_case_update(cid):
             else:
                 insert_items(cid, [it])
         add_event(cid, "NOTE", case["station_id"], None, "Case details updated", u)
-        audit("CASE_UPDATE", "case", cid, case["case_ref"], u)
+        _o, _n = diff(_old, snap_case(cid))
+        audit("CASE_UPDATE", "case", cid, case["case_ref"], u, old=_o, new=_n)
         stats = run_matching(u, case_id=cid) if case["case_type"] in LOST_TYPES else None
     return jsonify(ok=True, matching=stats)
 
@@ -1569,15 +1652,18 @@ def api_found_update(fid):
         raise ApiError("Matched, delivered or closed bags cannot be edited", "لا يمكن تعديل حقيبة تمت مطابقتها أو تسليمها أو إغلاقها", 409)
     d = body()
     d["airport"] = code_of("airports", row["airport_id"])
+    g._keep_airline = row["airline_id"]
     f = clean_found(d, u)
     f["airport_id"] = row["airport_id"]
     with tx():
+        _old = snap_found(fid)
         ex("UPDATE found_baggage SET tag_number=?,color=?,bag_type=?,size=?,brand=?,weight_kg=?,description=?,airline_id=?,flight_number=?,"
            "flight_date=?,found_date=?,owner_hint=?,storage_location=?,updated_at=? WHERE id=?",
            (f["tag_number"], f["color"], f["bag_type"], f["size"], f["brand"], f["weight_kg"], f["description"], f["airline_id"],
             f["flight_number"], f["flight_date"], f["found_date"], f["owner_hint"], f["storage_location"], now(), fid))
         add_event(row["case_id"], "NOTE", row["airport_id"], None, "Found-bag details updated", u)
-        audit("FOUND_UPDATE", "found", fid, row["found_ref"], u)
+        _o, _n = diff(_old, snap_found(fid))
+        audit("FOUND_UPDATE", "found", fid, row["found_ref"], u, old=_o, new=_n)
         stats = run_matching(u, found_id=fid)
     return jsonify(ok=True, matching=stats)
 
@@ -2011,7 +2097,8 @@ def api_user_update(uid):
     with tx():
         ex("UPDATE users SET full_name=?, email=?, role=?, station_id=?, perms_json=?, is_active=? WHERE id=?",
            (c["full_name"], c["email"], c["role"], c["station_id"], c["perms_json"], active, uid))
-        audit("USER_UPDATE", "user", uid, "%s role=%s active=%s custom_perms=%s" % (row["username"], c["role"], active, bool(c["perms_json"])), u)
+        audit("USER_UPDATE", "user", uid, "%s role=%s active=%s custom_perms=%s" % (row["username"], c["role"], active, bool(c["perms_json"])), u,
+              old=snap_user_old(row), new=snap_user_new(c, active))
     return jsonify(ok=True)
 
 
@@ -2053,7 +2140,7 @@ def audit_filters(a):
 @api("/api/audit", perm="audit.view")
 def api_audit():
     where, params = audit_filters(request.args)
-    res = paged("FROM audit_logs a", where, params, "a.id, a.username, a.action, a.entity, a.entity_id, a.details, a.ip, a.created_at", "a.id DESC")
+    res = paged("FROM audit_logs a", where, params, "a.id, a.username, a.action, a.entity, a.entity_id, a.details, a.ip, a.created_at, a.station, a.result, a.section", "a.id DESC")
     res["actions"] = [r["action"] for r in q("SELECT DISTINCT action FROM audit_logs ORDER BY action")]
     return jsonify(res)
 
@@ -2070,7 +2157,8 @@ def api_ref_airline():
         if q1("SELECT id FROM airlines WHERE iata_code=?", (code,)):
             ex("UPDATE airlines SET name=?, country=? WHERE iata_code=?", (name, s(d.get("country"), 40), code))
         else:
-            ex("INSERT INTO airlines(iata_code,name,country) VALUES(?,?,?)", (code, name, s(d.get("country"), 40)))
+            ex("INSERT INTO airlines(iata_code,name,country,status,created_at,created_by,created_by_name) VALUES(?,?,?,?,?,?,?)",
+               (code, name, s(d.get("country"), 40), "ACTIVE", now(), u["id"], u["full_name"]))
         audit("REFDATA_AIRLINE", "airline", None, "%s %s" % (code, name), u)
     return jsonify(ok=True)
 
@@ -2092,6 +2180,463 @@ def api_ref_airport():
     return jsonify(ok=True)
 
 
+# ======================================================================
+# 8b. AIRLINE MANAGEMENT + EMPLOYEE ACTIVITY MONITORING
+# ======================================================================
+def get_setting(key, default=None):
+    r = q1("SELECT value FROM settings WHERE key=?", (key,))
+    return r["value"] if r else default
+
+
+def idle_seconds():
+    try:
+        return max(60, int(get_setting("idle_seconds", "600")))
+    except ValueError:
+        return 600
+
+
+def _ts(v):
+    try:
+        return datetime.strptime(v, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp()
+    except (TypeError, ValueError):
+        return 0
+
+
+def start_work_session(u):
+    t = now()
+    cur = ex("INSERT INTO work_sessions(user_id,username,station,started_at,last_activity_at) VALUES(?,?,?,?,?)",
+             (u["id"], u["username"], u.get("station_code") or "", t, t))
+    session["wsid"] = cur.lastrowid
+
+
+def end_work_session(reason):
+    if session.get("wsid"):
+        ex("UPDATE work_sessions SET ended_at=?, end_reason=? WHERE id=? AND ended_at IS NULL", (now(), reason, session["wsid"]))
+
+
+def touch_activity(u):
+    """Real interaction timer: time between two interactions counts as ACTIVE if it is within the idle
+    threshold, otherwise as IDLE. Background polling never counts."""
+    if request.endpoint in ("api_notifications",):
+        return
+    wid = session.get("wsid")
+    ws = q1("SELECT id,last_activity_at FROM work_sessions WHERE id=? AND user_id=? AND ended_at IS NULL",
+            (wid, u["id"])) if wid else None
+    if not ws:
+        start_work_session(u)
+        return
+    t = now()
+    gap = _ts(t) - _ts(ws["last_activity_at"])
+    if gap < 1:
+        return
+    col = "active_seconds" if gap <= idle_seconds() else "idle_seconds"
+    ex("UPDATE work_sessions SET last_activity_at=?, %s=%s+? WHERE id=?" % (col, col), (t, int(gap), ws["id"]))
+
+
+def log_fail(msg):
+    """Record a failed / refused write operation (the transaction has already been rolled back)."""
+    try:
+        u = current_user()
+        if u and request.method in ("POST", "PUT", "DELETE", "PATCH") and request.endpoint != "api_login":
+            with tx():
+                audit("FAILED_OPERATION", "", None, "%s %s: %s" % (request.method, request.path, msg), u, result="FAIL")
+    except Exception:
+        app.logger.exception("could not log failed operation")
+
+
+SENSITIVE = ("password", "hash", "secret", "token", "csrf")
+
+
+def redact(d):
+    out = {}
+    for k, v in (d or {}).items():
+        if any(x in k.lower() for x in SENSITIVE):
+            continue
+        out[k] = v
+    return out
+
+
+def diff(o, n):
+    ks = [k for k in n if o.get(k) != n.get(k)]
+    return {k: o.get(k) for k in ks}, {k: n.get(k) for k in ks}
+
+
+def snap_case(cid):
+    r = q1("SELECT c.priority, c.notes, c.damage_description AS damage, p.full_name AS passenger, p.phone, p.email, "
+           "p.booking_ref, p.ticket_number, al.iata_code AS airline, f.flight_number AS flight, f.flight_date "
+           "FROM baggage_cases c LEFT JOIN passengers p ON p.id=c.passenger_id LEFT JOIN airlines al ON al.id=p.airline_id "
+           "LEFT JOIN flights f ON f.id=c.flight_id WHERE c.id=?", (cid,)) or {}
+    r["bags"] = "; ".join("%s/%s/%s/%s" % (x["tag_number"], x["color"], x["bag_type"], x["brand"])
+                          for x in q("SELECT tag_number,color,bag_type,brand FROM baggage_items WHERE case_id=? ORDER BY id", (cid,)))
+    return r
+
+
+def snap_found(fid):
+    return q1("SELECT fb.tag_number, fb.color, fb.bag_type, fb.size, fb.brand, fb.weight_kg, fb.description, fb.flight_number, "
+              "fb.flight_date, fb.found_date, fb.owner_hint, fb.storage_location, al.iata_code AS airline "
+              "FROM found_baggage fb LEFT JOIN airlines al ON al.id=fb.airline_id WHERE fb.id=?", (fid,)) or {}
+
+
+def snap_user_old(row):
+    return {"full_name": row["full_name"], "email": row["email"], "role": row["role"], "station_id": row["station_id"],
+            "active": row["is_active"], "permissions": row["perms_json"]}
+
+
+def snap_user_new(c, active):
+    return {"full_name": c["full_name"], "email": c["email"], "role": c["role"], "station_id": c["station_id"],
+            "active": active, "permissions": c["perms_json"]}
+
+
+# ---- airline management -------------------------------------------------
+AL_SEL = ("SELECT a.id, a.iata_code, a.name, a.country, a.phone, a.email, a.status, a.created_at, a.created_by_name, "
+          "(SELECT COUNT(*) FROM passengers p WHERE p.airline_id=a.id)+(SELECT COUNT(*) FROM flights f WHERE f.airline_id=a.id)"
+          "+(SELECT COUNT(*) FROM found_baggage b WHERE b.airline_id=a.id) AS used FROM airlines a")
+
+
+def al_row(aid):
+    r = q1(AL_SEL + " WHERE a.id=?", (aid,))
+    if not r:
+        raise ApiError("Airline not found", "شركة الطيران غير موجودة", 404)
+    return r
+
+
+def clean_airline(d, aid=None):
+    code = s(d.get("iata_code"), 2).upper()
+    if not RE_IATA2.match(code):
+        raise ApiError("Airline code: 2 letters/digits", "رمز شركة الطيران: حرفان/رقمان", field="iata_code")
+    name = s(d.get("name"), 80)
+    if len(name) < 2:
+        raise ApiError("Official name is required", "الاسم الرسمي مطلوب", field="name")
+    phone, email = s(d.get("phone"), 25), s(d.get("email"), 80)
+    if phone and not RE_PHONE.match(phone):
+        raise ApiError("Invalid phone number", "رقم التواصل غير صالح", field="phone")
+    if email and not RE_EMAIL.match(email):
+        raise ApiError("Invalid email address", "البريد الإلكتروني غير صالح", field="email")
+    dup = q1("SELECT id FROM airlines WHERE iata_code=?" + (" AND id<>?" if aid else ""), (code, aid) if aid else (code,))
+    if dup:
+        raise ApiError("This airline code is already registered", "رمز الشركة مسجل مسبقًا", 409, field="iata_code")
+    return {"iata_code": code, "name": name, "country": s(d.get("country"), 40), "phone": phone, "email": email}
+
+
+@api("/api/airlines", perm="airline.view")
+def api_airlines():
+    w, p = [], []
+    qv = s(request.args.get("q"), 60)
+    if qv:
+        w.append("(" + " OR ".join(like(x) for x in ("a.iata_code", "a.name", "a.country", "a.email")) + ")")
+        p += [lk(qv)] * 4
+    st = s(request.args.get("status"), 10).upper()
+    if st in ("ACTIVE", "SUSPENDED"):
+        w.append("a.status=?")
+        p.append(st)
+    rows = q(AL_SEL + ((" WHERE " + " AND ".join(w)) if w else "") + " ORDER BY a.iata_code", p)
+    return jsonify(rows=rows, total=len(rows))
+
+
+@api("/api/airlines", ("POST",), perm="airline.manage")
+def api_airline_create():
+    u, c = current_user(), clean_airline(body())
+    with tx():
+        aid = ex("INSERT INTO airlines(iata_code,name,country,phone,email,status,created_at,created_by,created_by_name) "
+                 "VALUES(?,?,?,?,?,'ACTIVE',?,?,?)", (c["iata_code"], c["name"], c["country"], c["phone"], c["email"],
+                                                      now(), u["id"], u["full_name"])).lastrowid
+        audit("AIRLINE_CREATE", "airline", aid, "%s %s" % (c["iata_code"], c["name"]), u, new=c)
+    return jsonify(ok=True, id=aid)
+
+
+@api("/api/airlines/<int:aid>", ("PUT",), perm="airline.manage")
+def api_airline_update(aid):
+    u, old = current_user(), al_row(aid)
+    c = clean_airline(body(), aid)
+    with tx():
+        ex("UPDATE airlines SET iata_code=?,name=?,country=?,phone=?,email=?,updated_at=? WHERE id=?",
+           (c["iata_code"], c["name"], c["country"], c["phone"], c["email"], now(), aid))
+        o, n = diff(old, c)
+        audit("AIRLINE_UPDATE", "airline", aid, "%s %s" % (c["iata_code"], c["name"]), u, old=o, new=n)
+    return jsonify(ok=True)
+
+
+def _al_status(aid, new, action):
+    u, row = current_user(), al_row(aid)
+    if row["status"] == new:
+        raise ApiError("Airline is already " + new.lower(), "الحالة كما هي بالفعل", 409)
+    with tx():
+        ex("UPDATE airlines SET status=?, updated_at=? WHERE id=?", (new, now(), aid))
+        audit(action, "airline", aid, "%s %s" % (row["iata_code"], row["name"]), u, old={"status": row["status"]}, new={"status": new})
+    return jsonify(ok=True)
+
+
+@api("/api/airlines/<int:aid>/suspend", ("POST",), perm="airline.manage")
+def api_airline_suspend(aid):
+    return _al_status(aid, "SUSPENDED", "AIRLINE_SUSPEND")
+
+
+@api("/api/airlines/<int:aid>/activate", ("POST",), perm="airline.manage")
+def api_airline_activate(aid):
+    return _al_status(aid, "ACTIVE", "AIRLINE_ACTIVATE")
+
+
+@api("/api/airlines/<int:aid>", ("DELETE",), perm="airline.delete")
+def api_airline_delete(aid):
+    u, row = current_user(), al_row(aid)
+    if row["used"]:
+        raise ApiError("This airline is linked to reports, flights or found bags and cannot be deleted. Suspend it instead.",
+                       "الشركة مرتبطة ببلاغات أو رحلات أو حقائب ولا يمكن حذفها. أوقفها بدلًا من ذلك.", 409)
+    with tx():
+        ex("DELETE FROM airlines WHERE id=?", (aid,))
+        audit("AIRLINE_DELETE", "airline", aid, "%s %s" % (row["iata_code"], row["name"]), u,
+              old={k: row[k] for k in ("iata_code", "name", "country", "phone", "email", "status")})
+    return jsonify(ok=True)
+
+
+# ---- activity monitoring --------------------------------------------------
+def act_scope(u):
+    if has_perm(u, "activity.all"):
+        return "all", None
+    if has_perm(u, "activity.team") and u.get("station_id"):
+        return "team", u["station_id"]
+    return "self", u["id"]
+
+
+def scope_sql(u, alias="u"):
+    k, v = act_scope(u)
+    if k == "all":
+        return "1=1", []
+    return ("%s.station_id=?" if k == "team" else "%s.id=?") % alias, [v]
+
+
+def act_log_where(u, a):
+    sc, sp = scope_sql(u, "x")
+    w, p = ["a.user_id IN (SELECT x.id FROM users x WHERE %s)" % sc], list(sp)
+    uf = s(a.get("user"), 40)
+    if uf.isdigit():
+        w.append("a.user_id=?")
+        p.append(int(uf))
+    elif uf:
+        w.append("(" + like("a.username") + ")")
+        p.append(lk(uf))
+    for col, key, n in (("a.station", "station", 3), ("a.role", "role", 30), ("a.action", "action", 40), ("a.result", "result", 4)):
+        v = s(a.get(key), n)
+        if v:
+            w.append(col + "=?")
+            p.append(v.upper() if key in ("station", "action", "result") else v)
+    qv = s(a.get("q"), 60)
+    if qv:
+        w.append("(" + " OR ".join(like(x) for x in ("a.details", "a.entity", "a.section")) + ")")
+        p += [lk(qv)] * 3
+    df, dt_ = pdate(a.get("date_from"), "date_from", False, True), pdate(a.get("date_to"), "date_to", False, True)
+    if df:
+        w.append("date(a.created_at) >= ?")
+        p.append(df)
+    if dt_:
+        w.append("date(a.created_at) <= ?")
+        p.append(dt_)
+    return " WHERE " + " AND ".join(w), p
+
+
+@api("/api/activity/log")
+def api_act_log():
+    u = current_user()
+    where, params = act_log_where(u, request.args)
+    res = paged("FROM audit_logs a", where, params,
+                "a.id, a.user_id, a.username, a.role, a.station, a.section, a.action, a.entity, a.entity_id, a.details, "
+                "a.result, a.old_value, a.new_value, a.created_at", "a.id DESC")
+    sc, sp = scope_sql(u)
+    res["actions"] = [r["action"] for r in q("SELECT DISTINCT action FROM audit_logs ORDER BY action")]
+    res["users"] = q("SELECT u.id, u.full_name, u.username FROM users u WHERE " + sc + " ORDER BY u.full_name", sp)
+    res["scope"] = act_scope(u)[0]
+    return jsonify(res)
+
+
+def overdue_count(df, dt_, ids):
+    """Open cases touched by these users in the window that are already past their due period."""
+    if not ids:
+        return {}
+    rows = q("SELECT DISTINCT e.user_id, c.id, c.case_type, c.created_at FROM baggage_events e JOIN baggage_cases c ON c.id=e.case_id "
+             "WHERE date(e.event_time) BETWEEN ? AND ? AND c.status NOT IN ('DELIVERED','CLOSED') AND e.user_id IN (%s)"
+             % ",".join("?" * len(ids)), [df, dt_] + ids)
+    out, t = {}, time.time()
+    for r in rows:
+        if t - _ts(r["created_at"]) > OVERDUE_DAYS.get(r["case_type"], 14) * 86400:
+            out[r["user_id"]] = out.get(r["user_id"], 0) + 1
+    return out
+
+
+def user_metrics(df, dt_, ids):
+    if not ids:
+        return {}
+    ph, M = ",".join("?" * len(ids)), {i: {"ops": 0, "created": 0, "matches": 0, "delivered": 0, "failed": 0, "handled": 0,
+                                           "closed_n": 0, "avg_hours": None, "logged": 0, "active": 0, "idle": 0, "review": 0}
+                                       for i in ids}
+    for r in q("SELECT user_id, SUM(result='OK' AND action NOT IN ('LOGIN','LOGOUT','FAILED_OPERATION')) ops, "
+               "SUM(action='CASE_CREATE' AND result='OK') created, SUM(action IN ('MATCH_CONFIRM','MATCH_REJECT','MATCH_MANUAL')) matches, "
+               "SUM(action='DELIVERY_DELIVERED') delivered, SUM(result='FAIL') failed FROM audit_logs "
+               "WHERE date(created_at) BETWEEN ? AND ? AND user_id IN (%s) GROUP BY user_id" % ph, [df, dt_] + ids):
+        M[r["user_id"]].update({k: r[k] or 0 for k in ("ops", "created", "matches", "delivered", "failed")})
+    for r in q("SELECT user_id, COUNT(DISTINCT case_id) n FROM baggage_events WHERE date(event_time) BETWEEN ? AND ? "
+               "AND event_type<>'REPORTED' AND user_id IN (%s) GROUP BY user_id" % ph, [df, dt_] + ids):
+        M[r["user_id"]]["handled"] = r["n"]
+    for r in q("SELECT e.user_id, COUNT(*) n, AVG((julianday(e.event_time)-julianday(c.created_at))*24) h FROM baggage_events e "
+               "JOIN baggage_cases c ON c.id=e.case_id WHERE e.event_type='CLOSED' AND date(e.event_time) BETWEEN ? AND ? "
+               "AND e.user_id IN (%s) GROUP BY e.user_id" % ph, [df, dt_] + ids):
+        M[r["user_id"]].update(closed_n=r["n"], avg_hours=round(r["h"], 1) if r["h"] is not None else None)
+    for r in q("SELECT user_id, SUM(active_seconds) a, SUM(idle_seconds) i, SUM(CAST((julianday(COALESCE(ended_at,last_activity_at))"
+               "-julianday(started_at))*86400 AS INTEGER)) l FROM work_sessions WHERE date(started_at) BETWEEN ? AND ? "
+               "AND user_id IN (%s) GROUP BY user_id" % ph, [df, dt_] + ids):
+        M[r["user_id"]].update(active=r["a"] or 0, idle=r["i"] or 0, logged=r["l"] or 0)
+    for uid, n in overdue_count(df, dt_, ids).items():
+        M[uid]["review"] = n
+    return M
+
+
+def close_stale_sessions():
+    with tx():
+        ex("UPDATE work_sessions SET ended_at=last_activity_at, end_reason='TIMEOUT' WHERE ended_at IS NULL "
+           "AND last_activity_at < datetime('now', ?)", ("-%d minutes" % IDLE_MINUTES,))
+
+
+@api("/api/activity/overview")
+def api_act_overview():
+    u = current_user()
+    close_stale_sessions()
+    day = pdate(request.args.get("date"), "date", False, True) or today()
+    sc, sp = scope_sql(u)
+    w, p = [sc], list(sp)
+    st, role, nm = s(request.args.get("station"), 3).upper(), s(request.args.get("role"), 30), s(request.args.get("user"), 40)
+    if st:
+        w.append("ap.iata_code=?")
+        p.append(st)
+    if role in ROLES:
+        w.append("u.role=?")
+        p.append(role)
+    if nm:
+        w.append("(" + like("u.full_name") + " OR " + like("u.username") + ")")
+        p += [lk(nm)] * 2
+    users = q("SELECT u.id,u.username,u.full_name,u.role,u.is_active,u.last_login,ap.iata_code AS station FROM users u "
+              "LEFT JOIN airports ap ON ap.id=u.station_id WHERE " + " AND ".join(w) + " ORDER BY u.full_name", p)
+    ids = [x["id"] for x in users]
+    M = user_metrics(day, day, ids)
+    last = {}
+    if ids:
+        ph = ",".join("?" * len(ids))
+        for r in q("SELECT w.user_id, w.started_at, w.last_activity_at, w.ended_at FROM work_sessions w JOIN "
+                   "(SELECT user_id, MAX(id) mid FROM work_sessions WHERE user_id IN (%s) GROUP BY user_id) m ON m.mid=w.id" % ph, ids):
+            last[r["user_id"]] = r
+        lo = {r["user_id"]: r["lo"] for r in q("SELECT user_id, MAX(ended_at) lo FROM work_sessions WHERE end_reason='LOGOUT' "
+                                               "AND user_id IN (%s) GROUP BY user_id" % ph, ids)}
+    else:
+        lo = {}
+    idle, sess, t = idle_seconds(), IDLE_MINUTES * 60, time.time()
+    summ = {"online": 0, "idle": 0, "offline": 0}
+    for x in users:
+        ws = last.get(x["id"])
+        status = "OFFLINE"
+        if ws and not ws["ended_at"]:
+            gap = t - _ts(ws["last_activity_at"])
+            status = "ONLINE" if gap <= idle else ("IDLE" if gap <= sess else "OFFLINE")
+        summ[status.lower()] += 1
+        x.update(M[x["id"]], status=status, last_activity=ws["last_activity_at"] if ws else None, last_logout=lo.get(x["id"]))
+    return jsonify(rows=users, date=day, summary=summ, scope=act_scope(u)[0],
+                   settings={"idle_minutes": idle // 60, "retention_days": int(get_setting("audit_retention_days", "0") or 0)})
+
+
+def _window(period, date):
+    n = {"day": 1, "week": 7, "month": 30}[period]
+    end = datetime.strptime(date, "%Y-%m-%d").date()
+    start = end - timedelta(days=n - 1)
+    pe = start - timedelta(days=1)
+    return start.isoformat(), end.isoformat(), (pe - timedelta(days=n - 1)).isoformat(), pe.isoformat()
+
+
+def _tot(M):
+    keys = ("ops", "created", "matches", "delivered", "failed", "handled", "review", "logged", "active", "idle", "closed_n")
+    t = {k: sum(m[k] for m in M.values()) for k in keys}
+    cn = sum(m["closed_n"] for m in M.values())
+    t["avg_hours"] = round(sum((m["avg_hours"] or 0) * m["closed_n"] for m in M.values()) / cn, 1) if cn else None
+    return t
+
+
+@api("/api/activity/report")
+def api_act_report():
+    u = current_user()
+    period = s(request.args.get("period"), 5) or "day"
+    if period not in ("day", "week", "month"):
+        raise ApiError("Invalid period", "فترة غير صالحة", field="period")
+    date = pdate(request.args.get("date"), "date", False, True) or today()
+    df, dt_, pdf, pdt = _window(period, date)
+    sc, sp = scope_sql(u)
+    w, p = [sc], list(sp)
+    st, uid = s(request.args.get("station"), 3).upper(), s(request.args.get("user"), 12)
+    if st:
+        w.append("ap.iata_code=?")
+        p.append(st)
+    if uid.isdigit():
+        w.append("u.id=?")
+        p.append(int(uid))
+    users = q("SELECT u.id,u.full_name,u.username,u.role,u.station_id,ap.iata_code AS station FROM users u "
+              "LEFT JOIN airports ap ON ap.id=u.station_id WHERE " + " AND ".join(w) + " ORDER BY u.full_name", p)
+    ids = [x["id"] for x in users]
+    cur, prev = user_metrics(df, dt_, ids), user_metrics(pdf, pdt, ids)
+    open_by_st = {r["station_id"]: r["n"] for r in q("SELECT station_id, COUNT(*) n FROM baggage_cases WHERE status NOT IN "
+                                                       "('DELIVERED','CLOSED') GROUP BY station_id")}
+    for x in users:   # workload context: open cases at the employee's station, so output is read against available work
+        x.update(cur[x["id"]], station_open=open_by_st.get(x["station_id"], 0))
+    return jsonify(period=period, window={"from": df, "to": dt_}, previous={"from": pdf, "to": pdt},
+                   current=_tot(cur), prev=_tot(prev), rows=users, scope=act_scope(u)[0])
+
+
+@api("/api/activity/ping", ("POST",))
+def api_act_ping():
+    return jsonify(ok=True)    # touch_activity() already ran in the request wrapper
+
+
+@api("/api/activity/settings", ("POST",), perm="activity.manage")
+def api_act_settings():
+    u, d = current_user(), body()
+    try:
+        im, rd = int(d.get("idle_minutes")), int(d.get("retention_days") or 0)
+    except (TypeError, ValueError):
+        raise ApiError("Numbers are required", "أدخل أرقامًا صحيحة")
+    if not 1 <= im <= 120:
+        raise ApiError("Idle threshold: 1 to 120 minutes", "حد الخمول: من 1 إلى 120 دقيقة", field="idle_minutes")
+    if rd != 0 and not 30 <= rd <= 3650:
+        raise ApiError("Retention: 0 (keep forever) or 30 to 3650 days", "مدة الاحتفاظ: 0 (دائمًا) أو من 30 إلى 3650 يومًا", field="retention_days")
+    with tx():
+        for k, v in (("idle_seconds", im * 60), ("audit_retention_days", rd)):
+            ex("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (k, str(v)))
+        audit("ACTIVITY_SETTINGS", "system", None, "idle=%dmin retention=%sd" % (im, rd), u)
+    return jsonify(ok=True)
+
+
+@api("/api/audit/verify", perm="audit.view")
+def api_audit_verify():
+    prev, checked = None, 0
+    for r in get_db().execute("SELECT * FROM audit_logs WHERE row_hash<>'' ORDER BY id"):
+        r = dict(r)
+        if prev is not None and r["prev_hash"] != prev:
+            return jsonify(ok=False, checked=checked, broken_at=r["id"], reason="chain")
+        if audit_hash(r) != r["row_hash"]:
+            return jsonify(ok=False, checked=checked, broken_at=r["id"], reason="content")
+        prev, checked = r["row_hash"], checked + 1
+    return jsonify(ok=True, checked=checked)
+
+
+@api("/api/audit/purge", ("POST",), perm="activity.manage")
+def api_audit_purge():
+    u = current_user()
+    days = int(get_setting("audit_retention_days", "0") or 0)
+    if days < 30:
+        raise ApiError("Set a retention period (30 days or more) first", "حدد مدة احتفاظ (30 يومًا أو أكثر) أولًا", 409)
+    cut = "-%d days" % days
+    with tx():
+        ex("INSERT OR REPLACE INTO settings(key,value) VALUES('audit_purge','1')")
+        n = ex("DELETE FROM audit_logs WHERE created_at < datetime('now', ?)", (cut,)).rowcount
+        ex("DELETE FROM work_sessions WHERE ended_at IS NOT NULL AND ended_at < datetime('now', ?)", (cut,))
+        ex("DELETE FROM settings WHERE key='audit_purge'")
+        audit("AUDIT_PURGE", "system", None, "%d rows older than %d days" % (n, days), u)
+    return jsonify(ok=True, deleted=n)
+
+
 def csv_safe(v):
     if v is None:
         return ""
@@ -2108,7 +2653,7 @@ def csv_response(name, header, rows):
     for r in rows:
         wr.writerow([csv_safe(x) for x in r])
     return Response("\ufeff" + buf.getvalue(), mimetype="text/csv",
-                    headers={"Content-Disposition": 'attachment; filename="iabtrace_%s_%s.csv"' % (name, today().replace("-", ""))})
+                    headers={"Content-Disposition": 'attachment; filename="iabaero_%s_%s.csv"' % (name, today().replace("-", ""))})
 
 
 @api("/export/<kind>.csv", perm="export")
@@ -2145,6 +2690,13 @@ def api_export(kind):
         rows = q("SELECT a.* FROM audit_logs a" + where + " ORDER BY a.id DESC LIMIT 50000", params)
         head = ["ID", "Time (UTC)", "User", "Action", "Entity", "Entity ID", "Details", "IP"]
         data = [[r["id"], r["created_at"], r["username"], r["action"], r["entity"], r["entity_id"], r["details"], r["ip"]] for r in rows]
+    elif kind == "activity":
+        where, params = act_log_where(u, request.args)
+        rows = q("SELECT a.* FROM audit_logs a" + where + " ORDER BY a.id DESC LIMIT 50000", params)
+        head = ["ID", "Time (UTC)", "Employee ID", "Employee", "Role", "Station", "Section", "Action", "Entity", "Entity ID",
+                "Description", "Result", "Previous values", "New values"]
+        data = [[r["id"], r["created_at"], r["user_id"], r["username"], r["role"], r["station"], r["section"], r["action"],
+                 r["entity"], r["entity_id"], r["details"], r["result"], r["old_value"], r["new_value"]] for r in rows]
     else:
         raise ApiError("Unknown export", "تصدير غير معروف", 404)
     with tx():
@@ -2176,7 +2728,7 @@ def grid(head, rows):
 def print_page(title, inner):
     return Response("<!doctype html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
                     "<title>%s</title><style>%s</style></head><body><button class=btn onclick='window.print()'>Print / Save as PDF - \u0637\u0628\u0627\u0639\u0629</button>"
-                    "<h1>IAB Trace - %s</h1><div class=sub>%s UTC</div>%s</body></html>" % (e(title), PRINT_CSS, e(title), now(), inner),
+                    "<h1>IAB aero - %s</h1><div class=sub>%s UTC</div>%s</body></html>" % (e(title), PRINT_CSS, e(title), now(), inner),
                     mimetype="text/html")
 
 
@@ -2619,6 +3171,18 @@ try{S.lang=localStorage.getItem('at_lang')||'ar'}catch(e){}
 const can=p=>!!S.user&&S.user.perms.indexOf(p)>=0;
 const PFX=/^(status|type|prio|role|event|bag|size|dst|fst|proof|perm|mk|ml)\.(.+)$/;
 const human=x=>{x=x.replace(/[._]/g,' ');if(/^[A-Z ]+$/.test(x))x=x.toLowerCase();return x.charAt(0).toUpperCase()+x.slice(1)};
+(function(){
+const AR2={'Add airline':'إضافة شركة طيران','Edit airline':'تعديل شركة طيران','Airline code':'رمز الشركة','Official name':'الاسم الرسمي','Country':'الدولة','Contact phone':'رقم التواصل','Email':'البريد الإلكتروني','Search':'بحث','Code, name, country, email':'الرمز أو الاسم أو الدولة أو البريد','Status':'الحالة','Active':'نشطة','Suspended':'موقوفة','Added by':'أضافها','Linked records':'سجلات مرتبطة','Code':'الرمز','Edit':'تعديل','Suspend':'إيقاف','Reactivate':'إعادة تفعيل','Delete':'حذف','Saved':'تم الحفظ',
+'Suspend {a}? Existing records are kept, but it can no longer be used in new reports.':'إيقاف {a}؟ تبقى السجلات الحالية كما هي، لكن لا يمكن استخدامها في بلاغات جديدة.','Reactivate {a}?':'إعادة تفعيل {a}؟','Delete {a}? This cannot be undone.':'حذف {a}؟ لا يمكن التراجع.',
+'Employee activity':'نشاط الموظفين','Overview':'نظرة عامة','Activity log':'سجل النشاط','Performance report':'تقرير الأداء','Online':'متصل','Idle':'خامل','Offline':'غير متصل','Success':'ناجحة','Failed':'فاشلة','Date':'التاريخ','Station':'المحطة','Role':'الدور','Employee':'الموظف','Reset':'إعادة ضبط','Last sign-in':'آخر دخول','Last activity':'آخر نشاط','Last sign-out':'آخر خروج','Logged in (min)':'مدة الدخول (د)','Active (min)':'نشاط فعلي (د)','Idle (min)':'خمول (د)','Operations':'العمليات','Reports added':'بلاغات أضافها','Cases handled':'بلاغات عالجها','Matches reviewed':'مطابقات راجعها','Deliveries':'التسليمات','Failed / review':'فاشلة / مراجعة',
+'Active time counts only real interaction with the system. A long gap is shown as idle time, not as proof that the employee is not working.':'النشاط الفعلي يُحسب من التفاعل الحقيقي مع النظام فقط. الفجوة الطويلة تظهر كخمول وليست دليلًا على أن الموظف لا يعمل.',
+'Activity settings':'إعدادات النشاط','Idle threshold (minutes)':'حد الخمول (دقائق)','Keep logs for (days, 0 = forever)':'مدة الاحتفاظ بالسجلات (أيام، 0 = دائمًا)','Save':'حفظ','Verify log integrity':'فحص سلامة السجل','Purge old logs':'حذف السجلات القديمة','Log integrity verified: {n} records, chain intact.':'سلامة السجل سليمة: {n} سجل والسلسلة متصلة.','Integrity check FAILED at record {id}.':'فشل فحص السلامة عند السجل {id}.','Purged {n} old records.':'تم حذف {n} سجل قديم.','Delete log records older than the retention period? This cannot be undone.':'حذف السجلات الأقدم من مدة الاحتفاظ؟ لا يمكن التراجع.',
+'Search details':'بحث في التفاصيل','Action':'العملية','Result':'النتيجة','From date':'من تاريخ','To date':'إلى تاريخ','records':'سجل','Time':'الوقت','Section':'القسم','Description':'الوصف','Export CSV':'تصدير CSV','Period':'الفترة','Daily':'يومي','Weekly (7 days)':'أسبوعي (7 أيام)','Monthly (30 days)':'شهري (30 يومًا)','Ending on':'تنتهي في','Show':'عرض','compared with':'مقارنة بـ','Failed operations':'عمليات فاشلة','Overdue cases touched':'بلاغات متأخرة تم التعامل معها','Avg processing (h)':'متوسط وقت المعالجة (ساعة)','Open cases at station':'بلاغات مفتوحة بالمحطة',
+'Read these figures against the station workload and the employee role. They are not a click count, and work done outside the system is not visible here.':'اقرأ هذه الأرقام بالنسبة لحجم العمل في المحطة ودور الموظف. فهي ليست عدد نقرات، والعمل خارج النظام لا يظهر هنا.',
+'perm.airline.view':'عرض شركات الطيران','perm.airline.manage':'إدارة شركات الطيران (إضافة/تعديل/إيقاف)','perm.airline.delete':'حذف شركات الطيران','perm.activity.team':'عرض نشاط موظفي المحطة','perm.activity.all':'عرض نشاط جميع الموظفين','perm.activity.manage':'إعدادات النشاط وسجلات الاحتفاظ'};
+for(const k in AR2)if(AR[k]===undefined)AR[k]=AR2[k];
+Object.assign(EN,{'perm.airline.view':'View airlines','perm.airline.manage':'Manage airlines (add / edit / suspend)','perm.airline.delete':'Delete airlines','perm.activity.team':'View station team activity','perm.activity.all':'View all employee activity','perm.activity.manage':'Activity settings & log retention'});
+})();
 const t=k=>{if(S.lang==='ar'&&AR[k]!==undefined)return AR[k];if(EN[k]!==undefined)return EN[k];const m=PFX.exec(k);return m?human(m[2]):k};
 const tf=(k,o)=>{let s=t(k);for(const n in o)s=s.split('{'+n+'}').join(o[n]);return s};
 const IC={
@@ -2639,6 +3203,7 @@ menu:'<line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/>
 edit:'<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/>',
 print:'<rect x="6" y="3" width="12" height="6"/><rect x="4" y="9" width="16" height="9" rx="1"/><rect x="7" y="14" width="10" height="7"/>',
 down:'<path d="M12 4v11M7 11l5 5 5-5M5 20h14"/>',
+pulse:'<polyline points="3,12 7,12 10,4 14,20 17,12 21,12"/>',
 plane:'<path d="M2 16l9-3V7a2 2 0 0 1 4 0v6l7 3v2l-7-2v3l2 2v1l-4-1-4 1v-1l2-2v-3l-9 2z"/>'};
 const ico=n=>'<svg viewBox="0 0 24 24" aria-hidden="true">'+(IC[n]||'')+'</svg>';
 const LOC=()=>S.lang==='ar'?'ar-EG-u-nu-latn':'en-GB';
@@ -2680,7 +3245,7 @@ function fld(name,label,o){o=o||{};
   return '<label class="f '+(o.cls||'')+'"><span>'+label+req+'</span>'+inp+'</label>'}
 function val(root){const o={};$$('input[name],select[name],textarea[name]',root).forEach(e=>{o[e.name]=e.type==='checkbox'?e.checked:e.value.trim()});return o}
 const enumOpts=(p,l)=>l.map(x=>[x,t(p+'.'+x)]);
-const airlineOpts=()=>S.meta.airlines.map(a=>[a.iata_code,a.iata_code+' — '+a.name]);
+const airlineOpts=(all,cur)=>S.meta.airlines.filter(a=>all||a.status!=='SUSPENDED'||a.iata_code===cur).map(a=>[a.iata_code,a.iata_code+' — '+a.name+(a.status==='SUSPENDED'?' ('+t('Suspended')+')':'')]);
 const COLORS=['Black','White','Red','Blue','Navy blue','Green','Grey','Silver','Brown','Beige','Pink','Purple','Orange','Yellow','Gold','Burgundy','أسود','أبيض','أحمر','أزرق','كحلي','أخضر','رمادي','فضي','بني','بيج','وردي','بنفسجي','برتقالي','أصفر','ذهبي'];
 function buildLists(){$('#lists').innerHTML='<datalist id="dl-airports">'+S.meta.airports.map(a=>'<option value="'+a.iata_code+'" label="'+esc(a.city+' - '+a.name)+'"></option>').join('')+'</datalist><datalist id="dl-colors">'+COLORS.map(c=>'<option value="'+c+'"></option>').join('')+'</datalist><datalist id="dl-couriers"><option value="Airport pickup"></option><option value="Aramex"></option><option value="DHL"></option><option value="FedEx"></option><option value="SMSA"></option><option value="Bosta"></option></datalist>'}
 function pager(res){
@@ -2706,18 +3271,18 @@ function svgLines(days,series){const W=340,H=170,L=26,mx=Math.max(1,...series.fl
   series.forEach(s=>{g+='<polyline fill="none" stroke="'+s.c+'" stroke-width="2.4" stroke-linejoin="round" points="'+s.v.map((v,i)=>x(i)+','+y(v)).join(' ')+'"/>'+s.v.map((v,i)=>'<circle cx="'+x(i)+'" cy="'+y(v)+'" r="2.6" fill="'+s.c+'"/>').join('')});
   return '<svg class="chart" viewBox="0 0 '+W+' '+H+'">'+g+'</svg><div class="lg">'+series.map(s=>'<span><i style="background:'+s.c+'"></i>'+esc(s.l)+'</span>').join('')+'</div>'}
 /* ---------- shell, router ---------- */
-const NAV=[['dashboard','dash','Dashboard','case.view'],['new','plus','New report','case.create|found.create'],['cases','search','Cases & search','case.view'],['found','box','Found bags','found.view'],['matching','link','Matching','case.view'],['messages','mail','Messages','msg.view'],['deliveries','truck','Deliveries','delivery.view'],['reports','chart','Reports','report.view'],null,['users','users','Users','user.manage'],['audit','shield','Audit log','audit.view'],['refdata','db','Reference data','refdata.manage']];
+const NAV=[['dashboard','dash','Dashboard','case.view'],['new','plus','New report','case.create|found.create'],['cases','search','Cases & search','case.view'],['found','box','Found bags','found.view'],['matching','link','Matching','case.view'],['messages','mail','Messages','msg.view'],['deliveries','truck','Deliveries','delivery.view'],['reports','chart','Reports','report.view'],['airlines','plane','Airlines','airline.view'],['activity','pulse','Employee activity','case.view|audit.view|activity.team|activity.all'],null,['users','users','Users','user.manage'],['audit','shield','Audit log','audit.view'],['refdata','db','Reference data','refdata.manage']];
 const canAny=s=>s.split('|').some(can);
 const applyDir=()=>{document.documentElement.dir=S.lang==='ar'?'rtl':'ltr';document.documentElement.lang=S.lang};
 function setLang(l){S.lang=l;try{localStorage.setItem('at_lang',l)}catch(e){}applyDir();if(S.user){showApp();route();poll()}else showLogin()}
 function showLogin(msg){
   applyDir();S.user=null;clearInterval(S.pollTimer);
-  $('#root').innerHTML='<div class="loginwrap"><form class="login" id="lf"><div class="strip"><span>IAB TRACE</span><span>BAG-OPS</span></div><div class="in"><div style="text-align:center"><h1>IAB Trace</h1><p style="margin:3px 0 6px;font-size:12px;font-weight:500">made: by Ahmed yahya and zaatar ai</p><p>'+t('Baggage tracing & case management')+'</p></div>'+(msg?'<div class="b b-URGENT" style="white-space:normal;padding:6px 9px">'+esc(msg)+'</div>':'')+'<label class="f"><span>'+t('Username')+'</span><input name="username" autocomplete="username" required autofocus></label><label class="f"><span>'+t('Password')+'</span><input name="password" type="password" autocomplete="current-password" required></label><button class="btn p" style="justify-content:center">'+t('Sign in')+'</button></div><div class="ft"><span></span><button type="button" class="btn s" id="ll">'+(S.lang==='ar'?'English':'العربية')+'</button></div></form></div>';
+  $('#root').innerHTML='<div class="loginwrap"><form class="login" id="lf"><div class="strip"><span>IAB AERO</span><span>BAG-OPS</span></div><div class="in"><div style="text-align:center"><h1>IAB aero</h1><p style="margin:3px 0 6px;font-size:12px;font-weight:500">made by: Ahmed yahia and zaatar ai</p><p>'+t('Baggage tracing & case management')+'</p></div>'+(msg?'<div class="b b-URGENT" style="white-space:normal;padding:6px 9px">'+esc(msg)+'</div>':'')+'<label class="f"><span>'+t('Username')+'</span><input name="username" autocomplete="username" required autofocus></label><label class="f"><span>'+t('Password')+'</span><input name="password" type="password" autocomplete="current-password" required></label><button class="btn p" style="justify-content:center">'+t('Sign in')+'</button></div><div class="ft"><span></span><button type="button" class="btn s" id="ll">'+(S.lang==='ar'?'English':'العربية')+'</button></div></form></div>';
   $('#ll').onclick=()=>setLang(S.lang==='ar'?'en':'ar');
   $('#lf').onsubmit=e=>{e.preventDefault();const f=e.target;run(async()=>{const d=await api('POST','/api/login',{username:f.username.value,password:f.password.value});S.user=d.user;S.csrf=d.csrf;await start()},$('button.p',f),f)}}
 function showApp(){
   const u=S.user;
-  $('#root').innerHTML='<header id="top"><button class="tb" id="menu" aria-label="menu">'+ico('menu')+'</button><a class="logo" href="#/dashboard">'+ico('plane')+'<span class="lt">IAB Trace<small>made: by Ahmed yahya and zaatar ai</small></span></a><input id="qs" type="search" placeholder="'+esc(t('Search case, tag, passenger, flight…'))+'"><span class="sp"></span>'+(u.station?'<span class="chip hide">'+esc(u.station)+'</span>':'')+'<button class="tb" id="bell" aria-label="notifications">'+ico('bell')+'<span class="dot" hidden></span></button><button class="tb" id="lang">'+ico('globe')+(S.lang==='ar'?'EN':'عربي')+'</button><button class="tb" id="um">'+esc(u.full_name)+' ▾</button></header><div id="shell"><nav id="side">'+NAV.map(n=>n===null?'<div class="sep"></div>':(canAny(n[3])?'<a href="#/'+n[0]+'" data-r="'+n[0]+'">'+ico(n[1])+'<span>'+t(n[2])+'</span></a>':'')).join('')+'</nav><main id="main"></main></div>';
+  $('#root').innerHTML='<header id="top"><button class="tb" id="menu" aria-label="menu">'+ico('menu')+'</button><a class="logo" href="#/dashboard">'+ico('plane')+'<span class="lt">IAB aero<small>made by: Ahmed yahia and zaatar ai</small></span></a><input id="qs" type="search" placeholder="'+esc(t('Search case, tag, passenger, flight…'))+'"><span class="sp"></span>'+(u.station?'<span class="chip hide">'+esc(u.station)+'</span>':'')+'<button class="tb" id="bell" aria-label="notifications">'+ico('bell')+'<span class="dot" hidden></span></button><button class="tb" id="lang">'+ico('globe')+(S.lang==='ar'?'EN':'عربي')+'</button><button class="tb" id="um">'+esc(u.full_name)+' ▾</button></header><div id="shell"><nav id="side">'+NAV.map(n=>n===null?'<div class="sep"></div>':(canAny(n[3])?'<a href="#/'+n[0]+'" data-r="'+n[0]+'">'+ico(n[1])+'<span>'+t(n[2])+'</span></a>':'')).join('')+'</nav><main id="main"></main></div>';
   $('#menu').onclick=()=>$('#side').classList.toggle('open');
   $('#lang').onclick=()=>setLang(S.lang==='ar'?'en':'ar');
   $('#qs').addEventListener('keydown',e=>{if(e.key==='Enter'&&e.target.value.trim()){go('/cases',{q:e.target.value.trim()});e.target.value=''}});
@@ -2764,7 +3329,7 @@ function runMatching(caseId,btn,after){run(async()=>{const r=await api('POST','/
 V.cases=async function(q){
   const tk=S.tok,res=await api('GET','/api/cases?'+qstr(q)),E=S.meta.enums;
   const adv=['case_ref','tag','passenger','flight','booking','airport','desc','date_from','date_to','airline','priority','date_field','overdue'].some(k=>q[k]);
-  const form='<form id="sf" class="card"><div class="g4">'+fld('q',t('Quick search'),{val:q.q,ph:t('Reference, tag, passenger, flight…')})+fld('type',t('Report type'),{opts:enumOpts('type',E.case_types),val:q.type})+fld('status',t('Status'),{opts:enumOpts('status',E.statuses),val:q.status})+'<div class="acts" style="align-self:end"><button class="btn p">'+ico('search')+t('Search')+'</button><button type="button" class="btn" id="rs">'+t('Reset')+'</button></div></div><details'+(adv?' open':'')+'><summary>'+t('Advanced search')+'</summary><div class="g4">'+fld('case_ref',t('Case reference'),{val:q.case_ref,up:1})+fld('tag',t('Baggage tag'),{val:q.tag,up:1})+fld('passenger',t('Passenger name'),{val:q.passenger})+fld('flight',t('Flight number'),{val:q.flight,up:1})+fld('booking',t('Booking reference'),{val:q.booking,up:1})+fld('airport',t('Airport'),{val:q.airport,up:1,list:'dl-airports',max:3})+fld('desc',t('Bag description'),{val:q.desc})+fld('airline',t('Airline'),{opts:airlineOpts(),val:q.airline})+fld('priority',t('Priority'),{opts:enumOpts('prio',E.priorities),val:q.priority})+fld('date_field',t('Date applies to'),{opts:[['created',t('Report date')],['flight',t('Flight date')]],val:q.date_field||'created',req:1})+fld('date_from',t('From date'),{type:'date',val:q.date_from})+fld('date_to',t('To date'),{type:'date',val:q.date_to})+fld('per_page',t('Rows per page'),{opts:[10,25,50,100],val:q.per_page||25,req:1})+'<label class="ck" style="align-self:end"><input type="checkbox" name="overdue"'+(q.overdue?' checked':'')+'>'+t('Overdue only')+'</label></div></details></form>';
+  const form='<form id="sf" class="card"><div class="g4">'+fld('q',t('Quick search'),{val:q.q,ph:t('Reference, tag, passenger, flight…')})+fld('type',t('Report type'),{opts:enumOpts('type',E.case_types),val:q.type})+fld('status',t('Status'),{opts:enumOpts('status',E.statuses),val:q.status})+'<div class="acts" style="align-self:end"><button class="btn p">'+ico('search')+t('Search')+'</button><button type="button" class="btn" id="rs">'+t('Reset')+'</button></div></div><details'+(adv?' open':'')+'><summary>'+t('Advanced search')+'</summary><div class="g4">'+fld('case_ref',t('Case reference'),{val:q.case_ref,up:1})+fld('tag',t('Baggage tag'),{val:q.tag,up:1})+fld('passenger',t('Passenger name'),{val:q.passenger})+fld('flight',t('Flight number'),{val:q.flight,up:1})+fld('booking',t('Booking reference'),{val:q.booking,up:1})+fld('airport',t('Airport'),{val:q.airport,up:1,list:'dl-airports',max:3})+fld('desc',t('Bag description'),{val:q.desc})+fld('airline',t('Airline'),{opts:airlineOpts(1),val:q.airline})+fld('priority',t('Priority'),{opts:enumOpts('prio',E.priorities),val:q.priority})+fld('date_field',t('Date applies to'),{opts:[['created',t('Report date')],['flight',t('Flight date')]],val:q.date_field||'created',req:1})+fld('date_from',t('From date'),{type:'date',val:q.date_from})+fld('date_to',t('To date'),{type:'date',val:q.date_to})+fld('per_page',t('Rows per page'),{opts:[10,25,50,100],val:q.per_page||25,req:1})+'<label class="ck" style="align-self:end"><input type="checkbox" name="overdue"'+(q.overdue?' checked':'')+'>'+t('Overdue only')+'</label></div></details></form>';
   const ex=Object.assign({},q);delete ex.page;
   const rows=res.rows.map(r=>'<tr class="click" data-href="#/cases/'+r.id+'"><td class="'+(r.overdue?'late':'')+' nb"><a class="mono" href="#/cases/'+r.id+'">'+esc(r.case_ref)+'</a></td><td>'+bd('type',r.case_type)+'</td><td>'+bd('status',r.status)+'</td><td>'+bd('prio',r.priority)+'</td><td>'+esc(r.passenger||'—')+'</td><td class="nb">'+mono(r.flight_number)+(r.flight_date?' <span class="muted">'+dd(r.flight_date)+'</span>':'')+'</td><td class="nb" dir="ltr">'+(r.origin?esc(r.origin)+' → '+esc(r.dest):'')+'</td><td>'+mono(r.tags)+'</td><td>'+esc(r.station)+'</td><td class="nb">'+dd(r.created_at)+'</td><td class="nb'+(r.overdue?' red':'')+'">'+dd(r.due_date)+'</td><td>'+(r.pending_matches?'<span class="b b-MATCHED">'+r.pending_matches+'</span>':'')+'</td></tr>').join('');
   if(!main('<div class="ph"><h2>'+t('Cases & search')+' <span class="muted">('+res.total+')</span></h2><div class="acts">'+(can('export')?'<a class="btn" href="/export/cases.csv?'+qstr(ex)+'">'+ico('down')+t('Export CSV')+'</a>':'')+(can('case.create')?'<a class="btn p" href="#/new">'+ico('plus')+t('New report')+'</a>':'')+'</div></div>'+form+(res.rows.length?'<div class="tw"><table class="dt"><thead><tr>'+th('Case ref','case_ref',q,'created_at')+th('Type','type',q,'created_at')+th('Status','status',q,'created_at')+th('Priority','priority',q,'created_at')+th('Passenger','passenger',q,'created_at')+th('Flight','flight_date',q,'created_at')+'<th>'+t('Route')+'</th><th>'+t('Bag tags')+'</th>'+th('Station','station',q,'created_at')+th('Reported','created_at',q,'created_at')+th('Due','due_date',q,'created_at')+'<th>'+t('Matches')+'</th></tr></thead><tbody>'+rows+'</tbody></table></div>'+pager(res):empty('No reports match your search')),tk))return;
@@ -2783,8 +3348,8 @@ V.new=async function(q){
   const lock=!!edit||(S.user.station&&['Baggage Agent','Station Agent'].indexOf(S.user.role)>=0);
   const mx='max="'+todayStr()+'"';
   const lostForm=d=>{const p=d.passenger||{},f=d.flight||{},items=d.items&&d.items.length?d.items:[{}];
-    return '<div id="mainf"><div class="card"><h3>'+t('Report')+'</h3><div class="g4">'+fld('priority',t('Priority'),{opts:enumOpts('prio',S.meta.enums.priorities),val:d.priority||'NORMAL',req:1})+fld('station',t('Reporting station'),{val:d.station||S.user.station||'',up:1,max:3,list:'dl-airports',req:1,attrs:lock?'readonly':''})+'</div></div><div class="card"><h3>'+t('Passenger')+'</h3><div class="g3">'+fld('full_name',t('Full name'),{val:p.full_name,req:1})+fld('phone',t('Phone'),{val:p.phone,type:'tel',max:25})+fld('email',t('E-mail'),{val:p.email,type:'email'})+fld('booking_ref',t('Booking reference (PNR)'),{val:p.booking_ref,up:1,max:8})+fld('ticket_number',t('Ticket number'),{val:p.ticket_number,max:20})+fld('airline',t('Airline'),{opts:airlineOpts(),val:p.airline,req:1})+'</div></div><div class="card"><h3>'+t('Flight')+'</h3><div class="g3">'+fld('flight_number',t('Flight number'),{val:f.flight_number,up:1,max:8,req:1,ph:'MS777'})+fld('flight_date',t('Flight date'),{type:'date',val:f.flight_date,req:1,attrs:mx})+fld('origin',t('Departure airport'),{val:f.origin,up:1,max:3,list:'dl-airports',req:1})+fld('destination',t('Arrival airport'),{val:f.destination,up:1,max:3,list:'dl-airports',req:1})+fld('transit',t('Transit stations'),{val:f.transit,up:1,max:40,ph:'IST, FRA'})+'</div></div></div><div class="card"><h3>'+t('Bags')+'</h3><div id="bags">'+items.map((it,i)=>bagCard(it,i+1)).join('')+'</div><button type="button" class="btn" id="addbag">'+ico('plus')+t('Add bag')+'</button></div><div id="extraf" class="card"><div class="g2">'+(type==='DAMAGED'?fld('damage_description',t('Damage description'),{rows:3,val:d.damage_description,req:1}):'')+fld('notes',t('Notes'),{rows:3,val:d.notes,max:1000})+'</div></div>'};
-  const foundForm=d=>'<div class="card"><h3>'+t('Found bag')+'</h3><div class="g4">'+fld('tag_number',t('Baggage tag'),{val:d.tag_number,up:1,max:14})+fld('color',t('Colour'),{val:d.color,list:'dl-colors',max:40})+fld('bag_type',t('Bag type'),{opts:enumOpts('bag',S.meta.enums.bag_types),val:d.bag_type||'SUITCASE_HARD',req:1})+fld('size',t('Size'),{opts:enumOpts('size',S.meta.enums.bag_sizes),val:d.size})+fld('brand',t('Brand'),{val:d.brand,max:40})+fld('weight_kg',t('Weight (kg)'),{type:'number',val:d.weight_kg,attrs:'min="0.1" max="80" step="0.1"'})+fld('owner_hint',t('Name on tag / label'),{val:d.owner_hint,max:100})+fld('description',t('Description'),{rows:2,val:d.description,cls:'span2',max:500})+'</div></div><div class="card"><h3>'+t('Where and when it was found')+'</h3><div class="g4">'+fld('airport',t('Found at airport'),{val:d.airport||S.user.station||'',up:1,max:3,list:'dl-airports',req:1,attrs:lock?'readonly':''})+fld('found_date',t('Found on'),{type:'date',val:d.found_date||todayStr(),req:1,attrs:mx})+fld('storage_location',t('Storage location'),{val:d.storage_location,max:80,ph:t('Shelf / office')})+fld('airline',t('Airline (if known)'),{opts:airlineOpts(),val:d.airline})+fld('flight_number',t('Flight number (if known)'),{val:d.flight_number,up:1,max:8})+fld('flight_date',t('Flight date (if known)'),{type:'date',val:d.flight_date,attrs:mx})+fld('notes',t('Notes'),{rows:2,val:d.notes,cls:'span2',max:500})+'</div></div>';
+    return '<div id="mainf"><div class="card"><h3>'+t('Report')+'</h3><div class="g4">'+fld('priority',t('Priority'),{opts:enumOpts('prio',S.meta.enums.priorities),val:d.priority||'NORMAL',req:1})+fld('station',t('Reporting station'),{val:d.station||S.user.station||'',up:1,max:3,list:'dl-airports',req:1,attrs:lock?'readonly':''})+'</div></div><div class="card"><h3>'+t('Passenger')+'</h3><div class="g3">'+fld('full_name',t('Full name'),{val:p.full_name,req:1})+fld('phone',t('Phone'),{val:p.phone,type:'tel',max:25})+fld('email',t('E-mail'),{val:p.email,type:'email'})+fld('booking_ref',t('Booking reference (PNR)'),{val:p.booking_ref,up:1,max:8})+fld('ticket_number',t('Ticket number'),{val:p.ticket_number,max:20})+fld('airline',t('Airline'),{opts:airlineOpts(0,p.airline),val:p.airline,req:1})+'</div></div><div class="card"><h3>'+t('Flight')+'</h3><div class="g3">'+fld('flight_number',t('Flight number'),{val:f.flight_number,up:1,max:8,req:1,ph:'MS777'})+fld('flight_date',t('Flight date'),{type:'date',val:f.flight_date,req:1,attrs:mx})+fld('origin',t('Departure airport'),{val:f.origin,up:1,max:3,list:'dl-airports',req:1})+fld('destination',t('Arrival airport'),{val:f.destination,up:1,max:3,list:'dl-airports',req:1})+fld('transit',t('Transit stations'),{val:f.transit,up:1,max:40,ph:'IST, FRA'})+'</div></div></div><div class="card"><h3>'+t('Bags')+'</h3><div id="bags">'+items.map((it,i)=>bagCard(it,i+1)).join('')+'</div><button type="button" class="btn" id="addbag">'+ico('plus')+t('Add bag')+'</button></div><div id="extraf" class="card"><div class="g2">'+(type==='DAMAGED'?fld('damage_description',t('Damage description'),{rows:3,val:d.damage_description,req:1}):'')+fld('notes',t('Notes'),{rows:3,val:d.notes,max:1000})+'</div></div>'};
+  const foundForm=d=>'<div class="card"><h3>'+t('Found bag')+'</h3><div class="g4">'+fld('tag_number',t('Baggage tag'),{val:d.tag_number,up:1,max:14})+fld('color',t('Colour'),{val:d.color,list:'dl-colors',max:40})+fld('bag_type',t('Bag type'),{opts:enumOpts('bag',S.meta.enums.bag_types),val:d.bag_type||'SUITCASE_HARD',req:1})+fld('size',t('Size'),{opts:enumOpts('size',S.meta.enums.bag_sizes),val:d.size})+fld('brand',t('Brand'),{val:d.brand,max:40})+fld('weight_kg',t('Weight (kg)'),{type:'number',val:d.weight_kg,attrs:'min="0.1" max="80" step="0.1"'})+fld('owner_hint',t('Name on tag / label'),{val:d.owner_hint,max:100})+fld('description',t('Description'),{rows:2,val:d.description,cls:'span2',max:500})+'</div></div><div class="card"><h3>'+t('Where and when it was found')+'</h3><div class="g4">'+fld('airport',t('Found at airport'),{val:d.airport||S.user.station||'',up:1,max:3,list:'dl-airports',req:1,attrs:lock?'readonly':''})+fld('found_date',t('Found on'),{type:'date',val:d.found_date||todayStr(),req:1,attrs:mx})+fld('storage_location',t('Storage location'),{val:d.storage_location,max:80,ph:t('Shelf / office')})+fld('airline',t('Airline (if known)'),{opts:airlineOpts(0,d.airline),val:d.airline})+fld('flight_number',t('Flight number (if known)'),{val:d.flight_number,up:1,max:8})+fld('flight_date',t('Flight date (if known)'),{type:'date',val:d.flight_date,attrs:mx})+fld('notes',t('Notes'),{rows:2,val:d.notes,cls:'span2',max:500})+'</div></div>';
   const collectLost=()=>{const m=val($('#mainf')),x=$('#extraf')?val($('#extraf')):{};return{case_type:type,priority:m.priority,station:m.station,passenger:{full_name:m.full_name,phone:m.phone,email:m.email,booking_ref:m.booking_ref,ticket_number:m.ticket_number,airline:m.airline},flight:{flight_number:m.flight_number,flight_date:m.flight_date,origin:m.origin,destination:m.destination,transit:m.transit},items:$$('.bagcard').map(c=>Object.assign(val(c),{id:c.dataset.id||undefined})),damage_description:x.damage_description||'',notes:x.notes||''}};
   const doneMsg=r=>r.matching&&r.matching.new?tf('Saved — {n} potential match(es) found',{n:r.matching.new}):t('Saved');
   const draw=()=>{
@@ -2803,7 +3368,7 @@ V.new=async function(q){
 V.found=async function(q){
   const tk=S.tok,res=await api('GET','/api/found?'+qstr(q)),E=S.meta.enums;
   const adv=['tag','ref','airport','airline','desc','date_from','date_to'].some(k=>q[k]);
-  const form='<form id="sf" class="card"><div class="g4">'+fld('q',t('Quick search'),{val:q.q,ph:t('Reference, tag, colour, brand…')})+fld('status',t('Status'),{opts:enumOpts('fst',E.found_statuses),val:q.status})+'<div class="acts" style="align-self:end"><button class="btn p">'+ico('search')+t('Search')+'</button><button type="button" class="btn" id="rs">'+t('Reset')+'</button></div></div><details'+(adv?' open':'')+'><summary>'+t('Advanced search')+'</summary><div class="g4">'+fld('ref',t('Found reference'),{val:q.ref,up:1})+fld('tag',t('Baggage tag'),{val:q.tag,up:1})+fld('desc',t('Bag description'),{val:q.desc})+fld('airport',t('Found at airport'),{val:q.airport,up:1,max:3,list:'dl-airports'})+fld('airline',t('Airline'),{opts:airlineOpts(),val:q.airline})+fld('date_from',t('From date'),{type:'date',val:q.date_from})+fld('date_to',t('To date'),{type:'date',val:q.date_to})+fld('per_page',t('Rows per page'),{opts:[10,25,50,100],val:q.per_page||25,req:1})+'</div></details></form>';
+  const form='<form id="sf" class="card"><div class="g4">'+fld('q',t('Quick search'),{val:q.q,ph:t('Reference, tag, colour, brand…')})+fld('status',t('Status'),{opts:enumOpts('fst',E.found_statuses),val:q.status})+'<div class="acts" style="align-self:end"><button class="btn p">'+ico('search')+t('Search')+'</button><button type="button" class="btn" id="rs">'+t('Reset')+'</button></div></div><details'+(adv?' open':'')+'><summary>'+t('Advanced search')+'</summary><div class="g4">'+fld('ref',t('Found reference'),{val:q.ref,up:1})+fld('tag',t('Baggage tag'),{val:q.tag,up:1})+fld('desc',t('Bag description'),{val:q.desc})+fld('airport',t('Found at airport'),{val:q.airport,up:1,max:3,list:'dl-airports'})+fld('airline',t('Airline'),{opts:airlineOpts(1),val:q.airline})+fld('date_from',t('From date'),{type:'date',val:q.date_from})+fld('date_to',t('To date'),{type:'date',val:q.date_to})+fld('per_page',t('Rows per page'),{opts:[10,25,50,100],val:q.per_page||25,req:1})+'</div></details></form>';
   const ex=Object.assign({},q);delete ex.page;
   const rows=res.rows.map(r=>'<tr class="click" data-href="#/cases/'+r.case_id+'"><td class="nb"><a class="mono" href="#/cases/'+r.case_id+'">'+esc(r.found_ref)+'</a></td><td>'+bd('fst',r.status)+'</td><td>'+mono(r.tag_number)+'</td><td>'+esc(r.color)+'</td><td>'+esc(t('bag.'+r.bag_type))+'</td><td>'+esc(r.brand)+'</td><td class="mono">'+esc(r.airport)+'</td><td class="nb">'+dd(r.found_date)+'</td><td>'+esc(r.airline||'')+'</td><td>'+esc(r.storage_location)+'</td><td>'+(r.pending_matches?'<span class="b b-MATCHED">'+r.pending_matches+'</span>':'')+'</td></tr>').join('');
   if(!main('<div class="ph"><h2>'+t('Found bags')+' <span class="muted">('+res.total+')</span></h2><div class="acts">'+(can('export')?'<a class="btn" href="/export/found.csv?'+qstr(ex)+'">'+ico('down')+t('Export CSV')+'</a>':'')+(can('found.create')?'<a class="btn p" href="#/new?type=FOUND">'+ico('plus')+t('Register found bag')+'</a>':'')+'</div></div>'+form+(res.rows.length?'<div class="tw"><table class="dt"><thead><tr>'+th('Found ref','found_ref',q,'found_date')+th('Status','status',q,'found_date')+th('Baggage tag','tag',q,'found_date')+'<th>'+t('Colour')+'</th><th>'+t('Bag type')+'</th><th>'+t('Brand')+'</th>'+th('Airport','airport',q,'found_date')+th('Found on','found_date',q,'found_date')+'<th>'+t('Airline')+'</th><th>'+t('Storage location')+'</th><th>'+t('Matches')+'</th></tr></thead><tbody>'+rows+'</tbody></table></div>'+pager(res):empty('No found bags match your search')),tk))return;
@@ -2959,6 +3524,63 @@ V.refdata=async function(){
   if(!main('<div class="ph"><h2>'+t('Reference data')+'</h2></div><div class="g2"><div class="card"><div class="ph" style="margin:0 0 8px"><h3 style="margin:0">'+t('Airlines')+' ('+M.airlines.length+')</h3><button class="btn s p" data-n="airlines">'+t('Add')+'</button></div><div class="tw" style="max-height:60vh"><table class="dt"><tbody>'+M.airlines.map(a=>'<tr class="click" data-k="airlines" data-c="'+a.iata_code+'"><td class="mono">'+esc(a.iata_code)+'</td><td>'+esc(a.name)+'</td><td>'+esc(a.country)+'</td></tr>').join('')+'</tbody></table></div></div><div class="card"><div class="ph" style="margin:0 0 8px"><h3 style="margin:0">'+t('Airports')+' ('+M.airports.length+')</h3><button class="btn s p" data-n="airports">'+t('Add')+'</button></div><div class="tw" style="max-height:60vh"><table class="dt"><tbody>'+M.airports.map(a=>'<tr class="click" data-k="airports" data-c="'+a.iata_code+'"><td class="mono">'+esc(a.iata_code)+'</td><td>'+esc(a.name)+'</td><td>'+esc(a.city)+'</td><td>'+esc(a.country)+'</td></tr>').join('')+'</tbody></table></div></div></div>',tk))return;
   $$('[data-n]').forEach(b=>b.onclick=()=>refModal(b.dataset.n,null,route));
   $$('tr[data-k]').forEach(r=>r.onclick=()=>refModal(r.dataset.k,M[r.dataset.k].find(x=>x.iata_code===r.dataset.c),route))};
+/* ---------- airlines ---------- */
+function airlineModal(row,done){
+  const m=modal(t(row?'Edit airline':'Add airline'),'<form class="g2">'+fld('iata_code',t('Airline code'),{val:row&&row.iata_code,up:1,max:2,req:1})+fld('name',t('Official name'),{val:row&&row.name,req:1,max:80})+fld('country',t('Country'),{val:row&&row.country,max:40})+fld('phone',t('Contact phone'),{val:row&&row.phone,type:'tel',max:25})+fld('email',t('Email'),{val:row&&row.email,type:'email',max:80})+'<div class="mf full"><button type="button" class="btn" data-close>'+t('Cancel')+'</button><button class="btn p">'+t('Save')+'</button></div></form>');
+  $('form',m.el).onsubmit=e=>{e.preventDefault();run(async()=>{await api(row?'PUT':'POST','/api/airlines'+(row?'/'+row.id:''),val(e.target));S.meta=await api('GET','/api/meta');buildLists();m.close();toast(t('Saved'));if(done)done()},$('.p',e.target),e.target)}}
+V.airlines=async function(q){
+  const tk=S.tok,res=await api('GET','/api/airlines?'+qstr({q:q.q,status:q.status})),mg=can('airline.manage'),dl=can('airline.delete');
+  const rows=res.rows.map(a=>'<tr><td class="mono"><b>'+esc(a.iata_code)+'</b></td><td>'+esc(a.name)+'</td><td>'+esc(a.country)+'</td><td class="nb">'+esc(a.phone)+'</td><td>'+esc(a.email)+'</td><td>'+(a.status==='ACTIVE'?'<span class="b b-CONFIRMED">'+t('Active')+'</span>':'<span class="b b-CLOSED">'+t('Suspended')+'</span>')+'</td><td class="nb">'+esc(a.created_by_name||'')+'<br><span class="muted">'+dd(a.created_at)+'</span></td><td>'+a.used+'</td><td class="nb">'+(mg?'<button class="btn s" data-e="'+a.id+'">'+t('Edit')+'</button> <button class="btn s" data-t="'+a.id+'">'+t(a.status==='ACTIVE'?'Suspend':'Reactivate')+'</button> ':'')+(dl?'<button class="btn s d" data-d="'+a.id+'">'+t('Delete')+'</button>':'')+'</td></tr>').join('');
+  if(!main('<div class="ph"><h2>'+t('Airlines')+' <span class="muted">('+res.total+')</span></h2><div class="acts">'+(mg?'<button class="btn p" id="na">'+ico('plus')+t('Add airline')+'</button>':'')+'</div></div><form id="sf" class="card"><div class="g4">'+fld('q',t('Search'),{val:q.q,ph:t('Code, name, country, email')})+fld('status',t('Status'),{opts:[['ACTIVE',t('Active')],['SUSPENDED',t('Suspended')]],val:q.status})+'<div class="acts" style="align-self:end"><button class="btn p">'+ico('search')+t('Search')+'</button><button type="button" class="btn" id="rs">'+t('Reset')+'</button></div></div></form>'+(res.rows.length?'<div class="tw"><table class="dt"><thead><tr><th>'+t('Code')+'</th><th>'+t('Official name')+'</th><th>'+t('Country')+'</th><th>'+t('Contact phone')+'</th><th>'+t('Email')+'</th><th>'+t('Status')+'</th><th>'+t('Added by')+'</th><th>'+t('Linked records')+'</th><th></th></tr></thead><tbody>'+rows+'</tbody></table></div>':empty()),tk))return;
+  $('#sf').onsubmit=e=>{e.preventDefault();go('/airlines',val(e.target))};$('#rs').onclick=()=>go('/airlines');
+  const na=$('#na');if(na)na.onclick=()=>airlineModal(null,route);
+  const find=b=>res.rows.find(x=>String(x.id)===b.dataset.e||String(x.id)===b.dataset.t||String(x.id)===b.dataset.d);
+  const refresh=async()=>{S.meta=await api('GET','/api/meta');buildLists();toast(t('Saved'));route()};
+  $$('[data-e]').forEach(b=>b.onclick=()=>airlineModal(find(b),route));
+  $$('[data-t]').forEach(b=>b.onclick=()=>{const a=find(b),sus=a.status==='ACTIVE';if(!confirm(tf(sus?'Suspend {a}? Existing records are kept, but it can no longer be used in new reports.':'Reactivate {a}?',{a:a.iata_code+' '+a.name})))return;run(async()=>{await api('POST','/api/airlines/'+a.id+'/'+(sus?'suspend':'activate'));await refresh()},b)});
+  $$('[data-d]').forEach(b=>b.onclick=()=>{const a=find(b);if(!confirm(tf('Delete {a}? This cannot be undone.',{a:a.iata_code+' '+a.name})))return;run(async()=>{await api('DELETE','/api/airlines/'+a.id);await refresh()},b)})};
+/* ---------- employee activity ---------- */
+const mn=s=>Math.round((s||0)/60);
+const stB=s=>'<span class="b b-'+(s==='ONLINE'?'CONFIRMED':s==='IDLE'?'DELAYED':'CLOSED')+'">'+t(s==='ONLINE'?'Online':s==='IDLE'?'Idle':'Offline')+'</span>';
+const rsB=r=>'<span class="b b-'+(r==='OK'?'CONFIRMED':'FAILED')+'">'+t(r==='OK'?'Success':'Failed')+'</span>';
+const stOpts=()=>S.meta.airports.map(a=>a.iata_code),roleOpts=()=>S.meta.roles.map(r=>[r,t('role.'+r)]);
+const dlt=(c,p,low)=>{if(c==null||p==null)return '';const d=p?(c-p)/p*100:(c?100:0);if(Math.abs(d)<0.5)return '<span class="muted">0%</span>';return '<span style="color:var('+((d>0)!==!!low?'--green':'--red')+')">'+(d>0?'▲':'▼')+Math.abs(Math.round(d))+'%</span>'};
+function diffHtml(a){if(!a.new_value&&!a.old_value)return '';let o={},n={};try{o=JSON.parse(a.old_value||'{}');n=JSON.parse(a.new_value||'{}')}catch(e){return ''}
+  const ks=Object.keys(Object.assign({},o,n));return '<div class="muted" style="font-size:12px">'+ks.map(k=>esc(k)+': '+(o[k]!=null&&o[k]!==''?'<s>'+esc(o[k])+'</s>':'')+(k in n?(k in o?' → ':'')+'<b>'+esc(n[k]==null?'—':n[k])+'</b>':'')).join(' · ')+'</div>'}
+const kpi=(l,v,extra,c)=>'<div class="kpi" style="--c:var('+(c||'--blue')+')"><b>'+v+'</b><span>'+t(l)+'</span> '+(extra||'')+'</div>';
+async function actOverview(q){
+  const res=await api('GET','/api/activity/overview?'+qstr({date:q.date,station:q.station,role:q.role,user:q.user})),sm=res.summary,mgr=can('activity.manage');
+  const head=['Employee','Role','Station','Status','Last sign-in','Last activity','Last sign-out','Logged in (min)','Active (min)','Idle (min)','Operations','Reports added','Cases handled','Matches reviewed','Deliveries','Failed / review'];
+  const rows=res.rows.map(r=>'<tr class="click" data-u="'+r.id+'"><td><b>'+esc(r.full_name)+'</b><br><span class="muted mono">#'+r.id+' · '+esc(r.username)+'</span></td><td>'+esc(t('role.'+r.role))+'</td><td class="mono">'+esc(r.station||'')+'</td><td>'+stB(r.status)+'</td><td class="nb">'+(dt(r.last_login)||'—')+'</td><td class="nb">'+(dt(r.last_activity)||'—')+'</td><td class="nb">'+(dt(r.last_logout)||'—')+'</td><td>'+mn(r.logged)+'</td><td>'+mn(r.active)+'</td><td>'+mn(r.idle)+'</td><td>'+r.ops+'</td><td>'+r.created+'</td><td>'+r.handled+'</td><td>'+r.matches+'</td><td>'+r.delivered+'</td><td>'+(r.failed?'<span class="red">'+r.failed+'</span>':'0')+' / '+(r.review?'<span class="red">'+r.review+'</span>':'0')+'</td></tr>').join('');
+  const st=res.settings;
+  const settings=mgr?'<form id="stf" class="card"><h3>'+t('Activity settings')+'</h3><div class="g4">'+fld('idle_minutes',t('Idle threshold (minutes)'),{type:'number',val:st.idle_minutes,req:1,attrs:'min="1" max="120"'})+fld('retention_days',t('Keep logs for (days, 0 = forever)'),{type:'number',val:st.retention_days,attrs:'min="0" max="3650"'})+'<div class="acts" style="align-self:end"><button class="btn p">'+t('Save')+'</button><button type="button" class="btn" id="vf">'+ico('shield')+t('Verify log integrity')+'</button><button type="button" class="btn d" id="pg">'+t('Purge old logs')+'</button></div></div></form>':'';
+  const html='<div class="kpis">'+kpi('Online',sm.online,'','--green')+kpi('Idle',sm.idle,'','--amber')+kpi('Offline',sm.offline,'','--grey')+'</div><form id="sf" class="card"><div class="g4">'+fld('date',t('Date'),{type:'date',val:res.date})+(res.scope==='all'?fld('station',t('Station'),{opts:stOpts(),val:q.station}):'')+(res.scope==='self'?'':fld('role',t('Role'),{opts:roleOpts(),val:q.role})+fld('user',t('Employee'),{val:q.user}))+'<div class="acts" style="align-self:end"><button class="btn p">'+ico('search')+t('Search')+'</button><button type="button" class="btn" id="rs">'+t('Reset')+'</button></div></div></form>'+(rows?'<div class="tw"><table class="dt"><thead><tr>'+head.map(h=>'<th>'+t(h)+'</th>').join('')+'</tr></thead><tbody>'+rows+'</tbody></table></div>':empty())+'<p class="muted">'+t('Active time counts only real interaction with the system. A long gap is shown as idle time, not as proof that the employee is not working.')+'</p>'+settings;
+  return{html:html,bind:()=>{
+    $('#sf').onsubmit=e=>{e.preventDefault();go('/activity',Object.assign(val(e.target),{tab:'overview'}))};$('#rs').onclick=()=>go('/activity');
+    $$('tr[data-u]').forEach(r=>r.onclick=()=>go('/activity',{tab:'log',user:r.dataset.u,date_from:res.date,date_to:res.date}));
+    const f=$('#stf');if(f){f.onsubmit=e=>{e.preventDefault();run(async()=>{await api('POST','/api/activity/settings',val(f));toast(t('Saved'));route()},$('.p',f),f)};
+      $('#vf').onclick=e=>run(async()=>{const r=await api('GET','/api/audit/verify');if(r.ok)toast(tf('Log integrity verified: {n} records, chain intact.',{n:r.checked}));else toast(tf('Integrity check FAILED at record {id}.',{id:r.broken_at}),'err')},e.currentTarget);
+      $('#pg').onclick=e=>{if(!confirm(t('Delete log records older than the retention period? This cannot be undone.')))return;run(async()=>{const r=await api('POST','/api/audit/purge');toast(tf('Purged {n} old records.',{n:r.deleted}));route()},e.currentTarget)}}
+    S.timers.push(setInterval(()=>{if(!document.querySelector('.mask'))route()},60000))}}}
+async function actLog(q){
+  const p=Object.assign({},q);delete p.tab;const res=await api('GET','/api/activity/log?'+qstr(p)),ex=Object.assign({},p);delete ex.page;
+  const rows=res.rows.map(a=>'<tr><td class="nb">'+dt(a.created_at)+'</td><td><b>'+esc(a.username)+'</b><br><span class="muted mono">#'+(a.user_id||'—')+'</span></td><td>'+esc(a.role?t('role.'+a.role):'')+'</td><td class="mono">'+esc(a.station||'')+'</td><td>'+esc(a.section)+'</td><td><span class="b">'+esc(a.action)+'</span></td><td>'+esc(a.details)+diffHtml(a)+'</td><td>'+rsB(a.result)+'</td></tr>').join('');
+  const self=res.scope==='self';
+  const html=(can('export')?'<div class="acts" style="margin-bottom:8px"><a class="btn" href="/export/activity.csv?'+qstr(ex)+'">'+ico('down')+t('Export CSV')+'</a></div>':'')+'<form id="sf" class="card"><div class="g4">'+fld('q',t('Search details'),{val:q.q})+(self?'':fld('user',t('Employee'),{opts:res.users.map(u=>[String(u.id),u.full_name+' ('+u.username+')']),val:q.user})+fld('role',t('Role'),{opts:roleOpts(),val:q.role}))+(res.scope==='all'?fld('station',t('Station'),{opts:stOpts(),val:q.station}):'')+fld('action',t('Action'),{opts:res.actions,val:q.action})+fld('result',t('Result'),{opts:[['OK',t('Success')],['FAIL',t('Failed')]],val:q.result})+fld('date_from',t('From date'),{type:'date',val:q.date_from})+fld('date_to',t('To date'),{type:'date',val:q.date_to})+'<div class="acts" style="align-self:end"><button class="btn p">'+ico('search')+t('Search')+'</button><button type="button" class="btn" id="rs">'+t('Reset')+'</button></div></div></form><p class="muted">'+res.total+' '+t('records')+'</p>'+(res.rows.length?'<div class="tw"><table class="dt"><thead><tr><th>'+t('Time')+'</th><th>'+t('Employee')+'</th><th>'+t('Role')+'</th><th>'+t('Station')+'</th><th>'+t('Section')+'</th><th>'+t('Action')+'</th><th>'+t('Description')+'</th><th>'+t('Result')+'</th></tr></thead><tbody>'+rows+'</tbody></table></div>'+pager(res):empty());
+  return{html:html,bind:()=>{$('#sf').onsubmit=e=>{e.preventDefault();go('/activity',Object.assign(val(e.target),{tab:'log',page:1}))};$('#rs').onclick=()=>go('/activity',{tab:'log'});bindList($('#main'),'/activity',q,'')}}}
+async function actReport(q){
+  const per=q.period||'day',res=await api('GET','/api/activity/report?'+qstr({period:per,date:q.date,station:q.station})),c=res.current,p=res.prev;
+  const cards=[['Operations','ops'],['Reports added','created'],['Cases handled','handled'],['Matches reviewed','matches'],['Deliveries','delivered'],['Failed operations','failed',1],['Overdue cases touched','review',1]].map(k=>kpi(k[0],c[k[1]],dlt(c[k[1]],p[k[1]],k[2]),k[2]?'--red':'--blue')).join('')+kpi('Avg processing (h)',c.avg_hours==null?'—':c.avg_hours,dlt(c.avg_hours,p.avg_hours,1),'--teal')+kpi('Active (min)',mn(c.active),dlt(c.active,p.active),'--green')+kpi('Idle (min)',mn(c.idle),dlt(c.idle,p.idle,1),'--grey');
+  const rows=res.rows.map(r=>'<tr><td><b>'+esc(r.full_name)+'</b><br><span class="muted mono">#'+r.id+'</span></td><td>'+esc(t('role.'+r.role))+'</td><td class="mono">'+esc(r.station||'')+'</td><td>'+r.ops+'</td><td>'+r.handled+'</td><td>'+(r.avg_hours==null?'—':r.avg_hours)+'</td><td>'+(r.failed?'<span class="red">'+r.failed+'</span>':'0')+'</td><td>'+(r.review?'<span class="red">'+r.review+'</span>':'0')+'</td><td>'+mn(r.active)+'</td><td>'+mn(r.idle)+'</td><td>'+r.station_open+'</td></tr>').join('');
+  const html='<form id="sf" class="card"><div class="g4">'+fld('period',t('Period'),{opts:[['day',t('Daily')],['week',t('Weekly (7 days)')],['month',t('Monthly (30 days)')]],val:per,req:1})+fld('date',t('Ending on'),{type:'date',val:q.date||todayStr()})+(res.scope==='all'?fld('station',t('Station'),{opts:stOpts(),val:q.station}):'')+'<div class="acts" style="align-self:end"><button class="btn p">'+ico('search')+t('Show')+'</button></div></div></form><p class="muted">'+dd(res.window.from)+' – '+dd(res.window.to)+' · '+t('compared with')+' '+dd(res.previous.from)+' – '+dd(res.previous.to)+'</p><div class="kpis">'+cards+'</div>'+(rows?'<div class="tw"><table class="dt"><thead><tr>'+['Employee','Role','Station','Operations','Cases handled','Avg processing (h)','Failed operations','Overdue cases touched','Active (min)','Idle (min)','Open cases at station'].map(h=>'<th>'+t(h)+'</th>').join('')+'</tr></thead><tbody>'+rows+'</tbody></table></div>':empty())+'<p class="muted">'+t('Read these figures against the station workload and the employee role. They are not a click count, and work done outside the system is not visible here.')+'</p>';
+  return{html:html,bind:()=>{$('#sf').onsubmit=e=>{e.preventDefault();go('/activity',Object.assign(val(e.target),{tab:'report'}))}}}}
+V.activity=async function(q){
+  const tk=S.tok,tab=['log','report'].indexOf(q.tab)>=0?q.tab:'overview';
+  const r=await(tab==='log'?actLog(q):tab==='report'?actReport(q):actOverview(q));
+  if(!main('<div class="ph"><h2>'+t('Employee activity')+'</h2></div><div class="tabs">'+[['overview','Overview'],['log','Activity log'],['report','Performance report']].map(x=>'<button data-tab="'+x[0]+'" class="'+(tab===x[0]?'on':'')+'">'+t(x[1])+'</button>').join('')+'</div>'+r.html,tk))return;
+  $$('[data-tab]').forEach(b=>b.onclick=()=>go('/activity',{tab:b.dataset.tab}));r.bind()};
+/* real interaction heartbeat (throttled) - feeds the active / idle timer */
+let _ping=0;['pointerdown','keydown','touchstart'].forEach(ev=>document.addEventListener(ev,()=>{const n=Date.now();if(S.user&&n-_ping>30000){_ping=n;api('POST','/api/activity/ping').catch(()=>{})}},{passive:true,capture:true}));
 /* ---------- boot ---------- */
 (async function(){
   applyDir();
@@ -2969,11 +3591,11 @@ V.refdata=async function(){
 _HTML = """<!doctype html>
 <html lang="ar" dir="rtl"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark">
-<title>IAB Trace</title>
+<title>IAB aero</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='5' fill='%2310253a'/%3E%3Cpath d='M3 16l8-2.7V8a2 2 0 0 1 4 0v5.3l6 2.7v2l-6-1.8v2.8l1.8 1.8v1l-3.8-.9-3.8.9v-1l1.8-1.8v-2.8L3 18z' fill='%23f5b301'/%3E%3C/svg%3E">
 <style>@@CSS@@</style></head>
 <body><div id="root"></div><div id="lists"></div><div id="modal-root"></div><div id="toasts"></div>
-<noscript>IAB Trace needs JavaScript.</noscript>
+<noscript>IAB aero needs JavaScript.</noscript>
 <script>@@JS@@</script></body></html>"""
 INDEX_HTML = _HTML.replace("@@CSS@@", APP_CSS).replace("@@JS@@", APP_JS)
 
