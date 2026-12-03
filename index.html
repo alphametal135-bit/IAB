@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="ar" dir="rtl"><head><script>(function(){
 var PY="v0.26.4", BASE="https://cdn.jsdelivr.net/pyodide/"+PY+"/full/", BRIDGE="import os, sys, json, traceback\nsys.path.insert(0, \"/app\")\nos.environ[\"AEROTRACE_DB\"] = os.environ.get(\"AEROTRACE_DB\") or \"/persist/aerotrace.db\"\ntry:\n    import sqlite3, hashlib, flask, markupsafe, werkzeug.security\nexcept BaseException:\n    raise RuntimeError(\"IMPORT FAILED:\\n\" + traceback.format_exc())\ntry:\n    import aerotrace\n    aerotrace.init_db()\nexcept BaseException:\n    raise RuntimeError(\"aerotrace failed:\\n\" + traceback.format_exc())\nclient = aerotrace.app.test_client()\n\ndef has_users():\n    c = aerotrace.raw_connect()\n    try:\n        return c.execute(\"SELECT COUNT(*) FROM users\").fetchone()[0] > 0\n    finally:\n        c.close()\n\ndef set_admin(pw, reset=False):\n    os.environ[\"AEROTRACE_ADMIN_PASSWORD\"] = pw\n    aerotrace.ensure_admin(reset=reset)\n    return True\n\ndef get_cookie():\n    c = client.get_cookie(\"session\")\n    return c.value if c else \"\"\n\ndef set_cookie(v):\n    if v:\n        client.set_cookie(\"session\", v)\n\ndef call(method, url, body, csrf):\n    h = {\"Accept\": \"application/json\"}\n    if method != \"GET\":\n        h[\"Content-Type\"] = \"application/json\"\n        h[\"X-CSRF-Token\"] = csrf or \"\"\n    r = client.open(url, method=method, data=(body if method != \"GET\" else None), headers=h)\n    return json.dumps({\"s\": r.status_code, \"t\": r.mimetype, \"d\": r.headers.get(\"Content-Disposition\", \"\"),\n                       \"b\": r.get_data(as_text=True), \"c\": get_cookie()})\n";
-var LOG=[],stage="",py=null, B={}, ST=document.createElement("script");
+var LOG=[],SUM=[],stage="",py=null, B={}, ST=document.createElement("script");
 var $=function(i){return document.getElementById(i)};
 function ui(h){var o=$("at-boot");if(o){o.hidden=false;o.querySelector("div").innerHTML=h}}
 function hide(){var o=$("at-boot");if(o)o.hidden=true}
@@ -13,13 +13,19 @@ function ask(){return new Promise(function(res){
 function call(m,u,b,c){var r=B.call(m,u,b||"",c||"");var o=JSON.parse(r);try{localStorage.setItem("at_sess",o.c||"")}catch(e){}return o}
 var ready=(async function(){
   msg("جاري التحميل… (أول مرة قد تأخذ دقيقة)","Loading… first run can take a minute");
-  stage="fetch pyodide.js";var s=document.createElement("script");s.src=BASE+"pyodide.js";
-  await new Promise(function(r,j){s.onload=r;s.onerror=function(){j(new Error("Could not load Pyodide from CDN"))};document.head.appendChild(s)});
-  stage="fetch stdlib";var sl=[BASE+"python_stdlib.zip","https://cdn.jsdelivr.net/npm/pyodide@0.26.4/python_stdlib.zip","https://unpkg.com/pyodide@0.26.4/python_stdlib.zip"],stdUrl=null;
-  for(var i=0;i<sl.length&&!stdUrl;i++){try{var rr=await F(sl[i],{cache:"reload"}),bb=new Uint8Array(await rr.arrayBuffer());
-    LOG.push("stdlib#"+(i+1)+" HTTP "+rr.status+" "+bb.length+"B "+rr.headers.get("content-type")+" head="+Array.prototype.slice.call(bb.subarray(0,4)).join(","));
-    if(rr.ok&&bb.length>1e6&&bb[0]===80&&bb[1]===75)stdUrl=URL.createObjectURL(new Blob([bb],{type:"application/zip"}))}catch(e){LOG.push("stdlib#"+(i+1)+" err: "+e)}}
-  stage="start pyodide";var cfg={indexURL:BASE,stdout:function(m){LOG.push(m)},stderr:function(m){LOG.push("ERR: "+m)}};if(stdUrl)cfg.stdLibURL=stdUrl;py=await loadPyodide(cfg);
+  var VERS=["v0.29.3","v0.28.3","v0.26.4"];
+  for(var vi=0;vi<VERS.length&&!py;vi++){var base="https://cdn.jsdelivr.net/pyodide/"+VERS[vi]+"/full/",stdUrl=null;
+    try{stage="fetch pyodide.js "+VERS[vi];
+      await new Promise(function(r,j){var s=document.createElement("script");s.src=base+"pyodide.js";s.onload=r;s.onerror=function(){j(new Error("script load failed"))};document.head.appendChild(s)});
+      stage="fetch stdlib "+VERS[vi];
+      try{var rr=await F(base+"python_stdlib.zip",{cache:"reload"}),bb=new Uint8Array(await rr.arrayBuffer());
+        SUM.push(VERS[vi]+" stdlib: HTTP "+rr.status+", "+bb.length+"B, head="+Array.prototype.slice.call(bb.subarray(0,4)).join(","));
+        if(rr.ok&&bb.length>1e6&&bb[0]===80&&bb[1]===75)stdUrl=URL.createObjectURL(new Blob([bb],{type:"application/zip"}))}catch(e){SUM.push(VERS[vi]+" stdlib err: "+e)}
+      for(var k=0;k<2&&!py;k++){if(k===1&&!stdUrl)break;stage="start pyodide "+VERS[vi]+(k?" (blob stdlib)":"");LOG.length=0;
+        var cfg={indexURL:base,stdout:function(m){LOG.push(m)},stderr:function(m){LOG.push("ERR: "+m)}};if(k)cfg.stdLibURL=stdUrl;
+        try{py=await loadPyodide(cfg)}catch(e){py=null;SUM.push(VERS[vi]+(k?" blob":"")+" FAILED: "+String(e&&e.message||e).split("\n")[0])}}
+    }catch(e){SUM.push(VERS[vi]+" FAILED: "+String(e&&e.message||e).split("\n")[0])}}
+  if(!py)throw new Error("All Pyodide versions failed");
   stage="load sqlite3+micropip";await py.loadPackage(["sqlite3","micropip"]);
   stage="load hashlib";try{await py.loadPackage("hashlib")}catch(e){LOG.push("hashlib: "+e)}
   stage="micropip install flask";await py.runPythonAsync("import micropip\nawait micropip.install('flask')");
@@ -36,7 +42,7 @@ var ready=(async function(){
   try{var c=localStorage.getItem("at_sess");if(c)B.set_cookie(c)}catch(e){}
   try{navigator.storage&&navigator.storage.persist&&navigator.storage.persist()}catch(e){}
   hide();
-})().catch(function(e){ui("<p><b>AeroTrace</b></p><p>تعذر التشغيل — Failed (reload to retry)</p><pre id='at-err' style='text-align:left;direction:ltr;white-space:pre-wrap;max-width:92vw;max-height:60vh;overflow:auto;font-size:12px'></pre>");$("at-err").textContent="stage: "+stage+"\n"+LOG.slice(-15).join("\n")+"\n"+String(e&&e.message||e);throw e});
+})().catch(function(e){ui("<p><b>AeroTrace</b></p><p>تعذر التشغيل — Failed (reload to retry)</p><pre id='at-err' style='text-align:left;direction:ltr;white-space:pre-wrap;max-width:92vw;max-height:60vh;overflow:auto;font-size:12px'></pre>");$("at-err").textContent="build 6 | stage: "+stage+"\n"+SUM.join("\n")+"\n---\n"+LOG.slice(-8).join("\n")+"\n"+String(e&&e.message||e);throw e});
 var F=window.fetch.bind(window);
 window.fetch=async function(u,o){
   if(typeof u==="string"&&u.indexOf("/api/")===0){
