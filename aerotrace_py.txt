@@ -2626,12 +2626,12 @@ async function api(method,url,body){
   let r;try{r=await fetch(url,o)}catch(e){throw Object.assign(new Error(t('Cannot reach the server')),{network:1})}
   let d=null;try{d=await r.json()}catch(e){}
   if(!r.ok){const er=(d&&d.error)||{en:'Request failed',ar:'فشل الطلب'};
-    if(r.status===401&&S.user){S.user=null;showLogin(t('Session expired, please sign in again'))}
-    throw Object.assign(new Error(er[S.lang]||er.en),{field:er.field,status:r.status})}
+    const exp=r.status===401&&!!S.user;if(exp){S.user=null;showLogin(t('Session expired, please sign in again'))}
+    throw Object.assign(new Error(er[S.lang]||er.en),{field:er.field,status:r.status,expired:exp})}
   return d}
 function toast(m,k){const el=document.createElement('div');el.className='toast '+(k||'');el.textContent=m;$('#toasts').appendChild(el);setTimeout(()=>el.remove(),k==='err'?6500:3800)}
 function markField(n,root){const el=$('[name="'+n+'"]',root||document);if(el){el.classList.add('err');el.focus();el.scrollIntoView({block:'center'});el.addEventListener('input',()=>el.classList.remove('err'),{once:true})}}
-async function run(fn,btn,root){if(btn)btn.disabled=true;try{return await fn()}catch(e){if(e.status===401)return;if(e.field)markField(e.field,root);toast(e.message,'err')}finally{if(btn)btn.disabled=false}}
+async function run(fn,btn,root){if(btn)btn.disabled=true;try{return await fn()}catch(e){if(e.expired)return;if(e.field)markField(e.field,root);toast(e.message,'err')}finally{if(btn)btn.disabled=false}}
 function modal(title,html,o){o=o||{};const root=$('#modal-root');
   root.insertAdjacentHTML('beforeend','<div class="mask"><div class="modal'+(o.wide?' wide':'')+'" role="dialog" aria-modal="true"><div class="mh"><h3>'+title+'</h3><button type="button" class="x" data-close aria-label="close">&times;</button></div><div class="mb">'+html+'</div></div></div>');
   const el=root.lastElementChild;const close=()=>{el.remove();if(o.onclose)o.onclose()};
