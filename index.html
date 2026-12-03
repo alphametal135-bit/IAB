@@ -15,7 +15,11 @@ var ready=(async function(){
   msg("جاري التحميل… (أول مرة قد تأخذ دقيقة)","Loading… first run can take a minute");
   stage="fetch pyodide.js";var s=document.createElement("script");s.src=BASE+"pyodide.js";
   await new Promise(function(r,j){s.onload=r;s.onerror=function(){j(new Error("Could not load Pyodide from CDN"))};document.head.appendChild(s)});
-  stage="start pyodide";py=await loadPyodide({indexURL:BASE,stdout:function(m){LOG.push(m)},stderr:function(m){LOG.push("ERR: "+m)}});
+  stage="fetch stdlib";var sl=[BASE+"python_stdlib.zip","https://cdn.jsdelivr.net/npm/pyodide@0.26.4/python_stdlib.zip","https://unpkg.com/pyodide@0.26.4/python_stdlib.zip"],stdUrl=null;
+  for(var i=0;i<sl.length&&!stdUrl;i++){try{var rr=await F(sl[i],{cache:"reload"}),bb=new Uint8Array(await rr.arrayBuffer());
+    LOG.push("stdlib#"+(i+1)+" HTTP "+rr.status+" "+bb.length+"B "+rr.headers.get("content-type")+" head="+Array.prototype.slice.call(bb.subarray(0,4)).join(","));
+    if(rr.ok&&bb.length>1e6&&bb[0]===80&&bb[1]===75)stdUrl=URL.createObjectURL(new Blob([bb],{type:"application/zip"}))}catch(e){LOG.push("stdlib#"+(i+1)+" err: "+e)}}
+  stage="start pyodide";var cfg={indexURL:BASE,stdout:function(m){LOG.push(m)},stderr:function(m){LOG.push("ERR: "+m)}};if(stdUrl)cfg.stdLibURL=stdUrl;py=await loadPyodide(cfg);
   stage="load sqlite3+micropip";await py.loadPackage(["sqlite3","micropip"]);
   stage="load hashlib";try{await py.loadPackage("hashlib")}catch(e){LOG.push("hashlib: "+e)}
   stage="micropip install flask";await py.runPythonAsync("import micropip\nawait micropip.install('flask')");
