@@ -43,7 +43,7 @@ var ready=(async function(){
   try{var c=localStorage.getItem("at_sess");if(c)B.set_cookie(c)}catch(e){}
   try{navigator.storage&&navigator.storage.persist&&navigator.storage.persist()}catch(e){}
   hide();
-})().catch(function(e){ui("<p><b>IAB Trace</b><br><small>made: by Ahmed yahya and zaatar ai</small></p><p>تعذر التشغيل — Failed (reload to retry)</p><pre id='at-err' style='text-align:left;direction:ltr;white-space:pre-wrap;max-width:92vw;max-height:60vh;overflow:auto;font-size:12px'></pre>");$("at-err").textContent="build 6 | stage: "+stage+"\n"+SUM.join("\n")+"\n---\n"+LOG.slice(-8).join("\n")+"\n"+String(e&&e.message||e);throw e});
+})().catch(function(e){ui("<p><b>IAB Trace</b><br><small>made by: Ahmed yahya and zaatar ai</small></p><p>تعذر التشغيل — Failed (reload to retry)</p><pre id='at-err' style='text-align:left;direction:ltr;white-space:pre-wrap;max-width:92vw;max-height:60vh;overflow:auto;font-size:12px'></pre>");$("at-err").textContent="build 6 | stage: "+stage+"\n"+SUM.join("\n")+"\n---\n"+LOG.slice(-8).join("\n")+"\n"+String(e&&e.message||e);throw e});
 var F=window.fetch.bind(window);
 window.fetch=async function(u,o){
   if(typeof u==="string"&&u.indexOf("/api/")===0){
