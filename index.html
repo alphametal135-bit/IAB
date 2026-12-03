@@ -5,10 +5,10 @@ var LOG=[],SUM=[],stage="",py=null, B={}, ST=document.createElement("script");
 var $=function(i){return document.getElementById(i)};
 function ui(h){var o=$("at-boot");if(o){o.hidden=false;o.querySelector("div").innerHTML=h}}
 function hide(){var o=$("at-boot");if(o)o.hidden=true}
-function msg(a,e){ui("<p><b>AeroTrace</b></p><p>"+a+"<br><small>"+e+"</small></p>")}
+function msg(a,e){ui("<p><b>IAB Trace</b><br><small>made: by Ahmed yahya and zaatar ai</small></p><p>"+a+"<br><small>"+e+"</small></p>")}
 function sync(){return new Promise(function(r,j){py.FS.syncfs(false,function(e){e?j(e):r()})})}
 function ask(){return new Promise(function(res){
-  ui("<p><b>AeroTrace</b></p><p>إنشاء حساب المدير (admin) — اختر كلمة سر<br><small>Create the admin account — choose a password</small></p><input id='at-pw' type='password' minlength='8' placeholder='8+ characters' style='padding:8px;width:90%'><p><button id='at-ok' style='padding:8px 18px'>OK</button></p>");
+  ui("<p><b>IAB Trace</b><br><small>made: by Ahmed yahya and zaatar ai</small></p><p>إنشاء حساب المدير (admin) — اختر كلمة سر<br><small>Create the admin account — choose a password</small></p><input id='at-pw' type='password' minlength='8' placeholder='8+ characters' style='padding:8px;width:90%'><p><button id='at-ok' style='padding:8px 18px'>OK</button></p>");
   $("at-ok").onclick=function(){var v=$("at-pw").value;if(v.length>=8)res(v);else $("at-pw").style.outline="2px solid red"}})}
 function call(m,u,b,c){var r=B.call(m,u,b||"",c||"");var o=JSON.parse(r);try{localStorage.setItem("at_sess",o.c||"")}catch(e){}return o}
 var ready=(async function(){
@@ -42,7 +42,7 @@ var ready=(async function(){
   try{var c=localStorage.getItem("at_sess");if(c)B.set_cookie(c)}catch(e){}
   try{navigator.storage&&navigator.storage.persist&&navigator.storage.persist()}catch(e){}
   hide();
-})().catch(function(e){ui("<p><b>AeroTrace</b></p><p>تعذر التشغيل — Failed (reload to retry)</p><pre id='at-err' style='text-align:left;direction:ltr;white-space:pre-wrap;max-width:92vw;max-height:60vh;overflow:auto;font-size:12px'></pre>");$("at-err").textContent="build 6 | stage: "+stage+"\n"+SUM.join("\n")+"\n---\n"+LOG.slice(-8).join("\n")+"\n"+String(e&&e.message||e);throw e});
+})().catch(function(e){ui("<p><b>IAB Trace</b><br><small>made: by Ahmed yahya and zaatar ai</small></p><p>تعذر التشغيل — Failed (reload to retry)</p><pre id='at-err' style='text-align:left;direction:ltr;white-space:pre-wrap;max-width:92vw;max-height:60vh;overflow:auto;font-size:12px'></pre>");$("at-err").textContent="build 6 | stage: "+stage+"\n"+SUM.join("\n")+"\n---\n"+LOG.slice(-8).join("\n")+"\n"+String(e&&e.message||e);throw e});
 var F=window.fetch.bind(window);
 window.fetch=async function(u,o){
   if(typeof u==="string"&&u.indexOf("/api/")===0){
@@ -62,7 +62,7 @@ document.addEventListener("click",async function(e){
 window.addEventListener("DOMContentLoaded",function(){
   $("at-gear").onclick=function(){$("at-menu").hidden=!$("at-menu").hidden};
   $("at-bk").onclick=async function(){await ready;var b=py.FS.readFile("/persist/aerotrace.db"),a=document.createElement("a");
-    a.href=URL.createObjectURL(new Blob([b],{type:"application/octet-stream"}));a.download="aerotrace_backup_"+new Date().toISOString().slice(0,10)+".db";a.click()};
+    a.href=URL.createObjectURL(new Blob([b],{type:"application/octet-stream"}));a.download="iabtrace_backup_"+new Date().toISOString().slice(0,10)+".db";a.click()};
   $("at-rs").onchange=async function(){var f=this.files[0];if(!f)return;await ready;
     if(!confirm("استرجاع النسخة سيستبدل كل البيانات الحالية. متابعة؟ / Restore will replace ALL current data. Continue?"))return;
     py.FS.writeFile("/persist/aerotrace.db",new Uint8Array(await f.arrayBuffer()));await sync();localStorage.removeItem("at_sess");location.reload()};
@@ -72,7 +72,7 @@ window.addEventListener("DOMContentLoaded",function(){
 })();
 </script><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light">
-<title>AeroTrace</title>
+<title>IAB Trace</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='5' fill='%2310253a'/%3E%3Cpath d='M3 16l8-2.7V8a2 2 0 0 1 4 0v5.3l6 2.7v2l-6-1.8v2.8l1.8 1.8v1l-3.8-.9-3.8.9v-1l1.8-1.8v-2.8L3 18z' fill='%23f5b301'/%3E%3C/svg%3E">
 <style>:root{--ink:#10253a;--ink2:#1b3a57;--paper:#eceff3;--card:#fff;--line:#d5dce4;--text:#16212c;--muted:#5b6a7a;--amber:#f5b301;--blue:#1565a8;--blue2:#0e4f87;--red:#c62828;--green:#1b7f4b;--violet:#6a3fb5;--teal:#0b7f86;--orange:#d9730d;--grey:#6b7785;--r:6px;--font:"Segoe UI",Tahoma,"Noto Sans Arabic","Noto Sans",Arial,sans-serif;--mono:ui-monospace,"SF Mono",Consolas,"Roboto Mono",monospace}
 *{box-sizing:border-box}
@@ -192,7 +192,7 @@ table.dt{border-collapse:collapse;width:100%;font-size:12.5px}
 @media print{#top,#side,.acts,.tabs{display:none!important}#main{padding:0}}
 </style></head>
 <body><div id='at-boot' style='position:fixed;inset:0;z-index:99999;background:#10253a;color:#fff;display:flex;align-items:center;justify-content:center;text-align:center;font:16px sans-serif'><div style='padding:20px'></div></div><button id='at-gear' title='Data / البيانات' style='position:fixed;bottom:8px;inset-inline-start:8px;z-index:9999;opacity:.55;border:0;border-radius:50%;width:34px;height:34px;font-size:18px;cursor:pointer'>⛁</button><div id='at-menu' hidden style='position:fixed;bottom:48px;inset-inline-start:8px;z-index:9999;background:#fff;color:#111;border:1px solid #888;border-radius:8px;padding:10px;display:flex;flex-direction:column;gap:8px;font:14px sans-serif'><button id='at-bk'>⬇ نسخة احتياطية / Backup (.db)</button><label style='cursor:pointer;text-align:center;border:1px solid #888;padding:2px 6px;border-radius:3px'>⬆ استرجاع / Restore<input id='at-rs' type='file' accept='.db' hidden></label><button id='at-rp'>🔑 إعادة تعيين كلمة سر المدير / Reset admin password</button></div><div id="root"></div><div id="lists"></div><div id="modal-root"></div><div id="toasts"></div>
-<noscript>AeroTrace needs JavaScript.</noscript>
+<noscript>IAB Trace needs JavaScript.</noscript>
 <script>const EN={'mk.tag':'Baggage tag','mk.color':'Colour','mk.type':'Bag type','mk.brand':'Brand','mk.desc':'Description','mk.airline':'Airline','mk.airport':'Airport','mk.date':'Flight date',
 'ml.exact':'Exact match','ml.partial':'Partial match','ml.close':'Close','ml.none':'No match','ml.unknown':'No data',
 'bag.SUITCASE_HARD':'Hard suitcase','bag.SUITCASE_SOFT':'Soft suitcase','dst.OUT_FOR_DELIVERY':'Out for delivery','proof.SIGNATURE':'Signature','proof.ID_CHECK':'ID check','proof.OTP':'One-time code',
@@ -351,12 +351,12 @@ const applyDir=()=>{document.documentElement.dir=S.lang==='ar'?'rtl':'ltr';docum
 function setLang(l){S.lang=l;try{localStorage.setItem('at_lang',l)}catch(e){}applyDir();if(S.user){showApp();route();poll()}else showLogin()}
 function showLogin(msg){
   applyDir();S.user=null;clearInterval(S.pollTimer);
-  $('#root').innerHTML='<div class="loginwrap"><form class="login" id="lf"><div class="strip"><span>AEROTRACE</span><span>BAG-OPS</span></div><div class="in"><div><h1>AeroTrace</h1><p>'+t('Baggage tracing & case management')+'</p></div>'+(msg?'<div class="b b-URGENT" style="white-space:normal;padding:6px 9px">'+esc(msg)+'</div>':'')+'<label class="f"><span>'+t('Username')+'</span><input name="username" autocomplete="username" required autofocus></label><label class="f"><span>'+t('Password')+'</span><input name="password" type="password" autocomplete="current-password" required></label><button class="btn p" style="justify-content:center">'+t('Sign in')+'</button></div><div class="ft"><span></span><button type="button" class="btn s" id="ll">'+(S.lang==='ar'?'English':'العربية')+'</button></div></form></div>';
+  $('#root').innerHTML='<div class="loginwrap"><form class="login" id="lf"><div class="strip"><span>IAB TRACE</span><span>BAG-OPS</span></div><div class="in"><div><h1>IAB Trace</h1><p style="margin:2px 0 8px;font-size:14px;font-weight:500">made: by Ahmed yahya and zaatar ai</p><p>'+t('Baggage tracing & case management')+'</p></div>'+(msg?'<div class="b b-URGENT" style="white-space:normal;padding:6px 9px">'+esc(msg)+'</div>':'')+'<label class="f"><span>'+t('Username')+'</span><input name="username" autocomplete="username" required autofocus></label><label class="f"><span>'+t('Password')+'</span><input name="password" type="password" autocomplete="current-password" required></label><button class="btn p" style="justify-content:center">'+t('Sign in')+'</button></div><div class="ft"><span></span><button type="button" class="btn s" id="ll">'+(S.lang==='ar'?'English':'العربية')+'</button></div></form></div>';
   $('#ll').onclick=()=>setLang(S.lang==='ar'?'en':'ar');
   $('#lf').onsubmit=e=>{e.preventDefault();const f=e.target;run(async()=>{const d=await api('POST','/api/login',{username:f.username.value,password:f.password.value});S.user=d.user;S.csrf=d.csrf;await start()},$('button.p',f),f)}}
 function showApp(){
   const u=S.user;
-  $('#root').innerHTML='<header id="top"><button class="tb" id="menu" aria-label="menu">'+ico('menu')+'</button><a class="logo" href="#/dashboard">'+ico('plane')+'AeroTrace</a><input id="qs" type="search" placeholder="'+esc(t('Search case, tag, passenger, flight…'))+'"><span class="sp"></span>'+(u.station?'<span class="chip hide">'+esc(u.station)+'</span>':'')+'<button class="tb" id="bell" aria-label="notifications">'+ico('bell')+'<span class="dot" hidden></span></button><button class="tb" id="lang">'+ico('globe')+(S.lang==='ar'?'EN':'عربي')+'</button><button class="tb" id="um">'+esc(u.full_name)+' ▾</button></header><div id="shell"><nav id="side">'+NAV.map(n=>n===null?'<div class="sep"></div>':(canAny(n[3])?'<a href="#/'+n[0]+'" data-r="'+n[0]+'">'+ico(n[1])+'<span>'+t(n[2])+'</span></a>':'')).join('')+'</nav><main id="main"></main></div>';
+  $('#root').innerHTML='<header id="top"><button class="tb" id="menu" aria-label="menu">'+ico('menu')+'</button><a class="logo" href="#/dashboard">'+ico('plane')+'IAB Trace</a><input id="qs" type="search" placeholder="'+esc(t('Search case, tag, passenger, flight…'))+'"><span class="sp"></span>'+(u.station?'<span class="chip hide">'+esc(u.station)+'</span>':'')+'<button class="tb" id="bell" aria-label="notifications">'+ico('bell')+'<span class="dot" hidden></span></button><button class="tb" id="lang">'+ico('globe')+(S.lang==='ar'?'EN':'عربي')+'</button><button class="tb" id="um">'+esc(u.full_name)+' ▾</button></header><div id="shell"><nav id="side">'+NAV.map(n=>n===null?'<div class="sep"></div>':(canAny(n[3])?'<a href="#/'+n[0]+'" data-r="'+n[0]+'">'+ico(n[1])+'<span>'+t(n[2])+'</span></a>':'')).join('')+'</nav><main id="main"></main></div>';
   $('#menu').onclick=()=>$('#side').classList.toggle('open');
   $('#lang').onclick=()=>setLang(S.lang==='ar'?'en':'ar');
   $('#qs').addEventListener('keydown',e=>{if(e.key==='Enter'&&e.target.value.trim()){go('/cases',{q:e.target.value.trim()});e.target.value=''}});

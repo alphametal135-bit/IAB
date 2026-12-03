@@ -38,7 +38,7 @@ except ImportError:
 # ======================================================================
 # 1. CONFIGURATION & CONSTANTS
 # ======================================================================
-APP_NAME = "AeroTrace"
+APP_NAME = "IAB Trace"
 VERSION = "1.0.0"
 try:
     BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -2108,7 +2108,7 @@ def csv_response(name, header, rows):
     for r in rows:
         wr.writerow([csv_safe(x) for x in r])
     return Response("\ufeff" + buf.getvalue(), mimetype="text/csv",
-                    headers={"Content-Disposition": 'attachment; filename="aerotrace_%s_%s.csv"' % (name, today().replace("-", ""))})
+                    headers={"Content-Disposition": 'attachment; filename="iabtrace_%s_%s.csv"' % (name, today().replace("-", ""))})
 
 
 @api("/export/<kind>.csv", perm="export")
@@ -2176,7 +2176,7 @@ def grid(head, rows):
 def print_page(title, inner):
     return Response("<!doctype html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
                     "<title>%s</title><style>%s</style></head><body><button class=btn onclick='window.print()'>Print / Save as PDF - \u0637\u0628\u0627\u0639\u0629</button>"
-                    "<h1>AeroTrace - %s</h1><div class=sub>%s UTC</div>%s</body></html>" % (e(title), PRINT_CSS, e(title), now(), inner),
+                    "<h1>IAB Trace - %s</h1><div class=sub>%s UTC</div>%s</body></html>" % (e(title), PRINT_CSS, e(title), now(), inner),
                     mimetype="text/html")
 
 
@@ -2682,12 +2682,12 @@ const applyDir=()=>{document.documentElement.dir=S.lang==='ar'?'rtl':'ltr';docum
 function setLang(l){S.lang=l;try{localStorage.setItem('at_lang',l)}catch(e){}applyDir();if(S.user){showApp();route();poll()}else showLogin()}
 function showLogin(msg){
   applyDir();S.user=null;clearInterval(S.pollTimer);
-  $('#root').innerHTML='<div class="loginwrap"><form class="login" id="lf"><div class="strip"><span>AEROTRACE</span><span>BAG-OPS</span></div><div class="in"><div><h1>AeroTrace</h1><p>'+t('Baggage tracing & case management')+'</p></div>'+(msg?'<div class="b b-URGENT" style="white-space:normal;padding:6px 9px">'+esc(msg)+'</div>':'')+'<label class="f"><span>'+t('Username')+'</span><input name="username" autocomplete="username" required autofocus></label><label class="f"><span>'+t('Password')+'</span><input name="password" type="password" autocomplete="current-password" required></label><button class="btn p" style="justify-content:center">'+t('Sign in')+'</button></div><div class="ft"><span></span><button type="button" class="btn s" id="ll">'+(S.lang==='ar'?'English':'العربية')+'</button></div></form></div>';
+  $('#root').innerHTML='<div class="loginwrap"><form class="login" id="lf"><div class="strip"><span>IAB TRACE</span><span>BAG-OPS</span></div><div class="in"><div><h1>IAB Trace</h1><p style="margin:2px 0 8px;font-size:14px;font-weight:500">made: by Ahmed yahya and zaatar ai</p><p>'+t('Baggage tracing & case management')+'</p></div>'+(msg?'<div class="b b-URGENT" style="white-space:normal;padding:6px 9px">'+esc(msg)+'</div>':'')+'<label class="f"><span>'+t('Username')+'</span><input name="username" autocomplete="username" required autofocus></label><label class="f"><span>'+t('Password')+'</span><input name="password" type="password" autocomplete="current-password" required></label><button class="btn p" style="justify-content:center">'+t('Sign in')+'</button></div><div class="ft"><span></span><button type="button" class="btn s" id="ll">'+(S.lang==='ar'?'English':'العربية')+'</button></div></form></div>';
   $('#ll').onclick=()=>setLang(S.lang==='ar'?'en':'ar');
   $('#lf').onsubmit=e=>{e.preventDefault();const f=e.target;run(async()=>{const d=await api('POST','/api/login',{username:f.username.value,password:f.password.value});S.user=d.user;S.csrf=d.csrf;await start()},$('button.p',f),f)}}
 function showApp(){
   const u=S.user;
-  $('#root').innerHTML='<header id="top"><button class="tb" id="menu" aria-label="menu">'+ico('menu')+'</button><a class="logo" href="#/dashboard">'+ico('plane')+'AeroTrace</a><input id="qs" type="search" placeholder="'+esc(t('Search case, tag, passenger, flight…'))+'"><span class="sp"></span>'+(u.station?'<span class="chip hide">'+esc(u.station)+'</span>':'')+'<button class="tb" id="bell" aria-label="notifications">'+ico('bell')+'<span class="dot" hidden></span></button><button class="tb" id="lang">'+ico('globe')+(S.lang==='ar'?'EN':'عربي')+'</button><button class="tb" id="um">'+esc(u.full_name)+' ▾</button></header><div id="shell"><nav id="side">'+NAV.map(n=>n===null?'<div class="sep"></div>':(canAny(n[3])?'<a href="#/'+n[0]+'" data-r="'+n[0]+'">'+ico(n[1])+'<span>'+t(n[2])+'</span></a>':'')).join('')+'</nav><main id="main"></main></div>';
+  $('#root').innerHTML='<header id="top"><button class="tb" id="menu" aria-label="menu">'+ico('menu')+'</button><a class="logo" href="#/dashboard">'+ico('plane')+'IAB Trace</a><input id="qs" type="search" placeholder="'+esc(t('Search case, tag, passenger, flight…'))+'"><span class="sp"></span>'+(u.station?'<span class="chip hide">'+esc(u.station)+'</span>':'')+'<button class="tb" id="bell" aria-label="notifications">'+ico('bell')+'<span class="dot" hidden></span></button><button class="tb" id="lang">'+ico('globe')+(S.lang==='ar'?'EN':'عربي')+'</button><button class="tb" id="um">'+esc(u.full_name)+' ▾</button></header><div id="shell"><nav id="side">'+NAV.map(n=>n===null?'<div class="sep"></div>':(canAny(n[3])?'<a href="#/'+n[0]+'" data-r="'+n[0]+'">'+ico(n[1])+'<span>'+t(n[2])+'</span></a>':'')).join('')+'</nav><main id="main"></main></div>';
   $('#menu').onclick=()=>$('#side').classList.toggle('open');
   $('#lang').onclick=()=>setLang(S.lang==='ar'?'en':'ar');
   $('#qs').addEventListener('keydown',e=>{if(e.key==='Enter'&&e.target.value.trim()){go('/cases',{q:e.target.value.trim()});e.target.value=''}});
@@ -2939,11 +2939,11 @@ V.refdata=async function(){
 _HTML = """<!doctype html>
 <html lang="ar" dir="rtl"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light">
-<title>AeroTrace</title>
+<title>IAB Trace</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='5' fill='%2310253a'/%3E%3Cpath d='M3 16l8-2.7V8a2 2 0 0 1 4 0v5.3l6 2.7v2l-6-1.8v2.8l1.8 1.8v1l-3.8-.9-3.8.9v-1l1.8-1.8v-2.8L3 18z' fill='%23f5b301'/%3E%3C/svg%3E">
 <style>@@CSS@@</style></head>
 <body><div id="root"></div><div id="lists"></div><div id="modal-root"></div><div id="toasts"></div>
-<noscript>AeroTrace needs JavaScript.</noscript>
+<noscript>IAB Trace needs JavaScript.</noscript>
 <script>@@JS@@</script></body></html>"""
 INDEX_HTML = _HTML.replace("@@CSS@@", APP_CSS).replace("@@JS@@", APP_JS)
 
