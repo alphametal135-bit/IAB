@@ -2522,6 +2522,36 @@ table.dt{border-collapse:collapse;width:100%;font-size:12.5px}
 #main{padding:10px 8px 40px}.tagcard{flex-direction:column}.tagcard .stub{border-inline-end:0;border-bottom:2px dashed rgba(16,37,58,.5);border-radius:9px 9px 0 0}.tagcard .stub::before,.tagcard .stub::after{display:none}.ev{grid-template-columns:1fr}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
 @media print{#top,#side,.acts,.tabs{display:none!important}#main{padding:0}}
+.logo .lt{display:flex;flex-direction:column;align-items:center;line-height:1.15}.logo .lt small{font-size:10px;font-weight:500;color:#9db3c8}
+@media(max-width:480px){.logo .lt small{display:none}}
+html{color-scheme:light}
+html[data-theme=dark]{color-scheme:dark;--paper:#0e1620;--card:#16202b;--line:#2b3a4a;--text:#e6edf3;--muted:#9fb0c0;--ink2:#244764}
+html[data-theme=dark] .pop,html[data-theme=dark] .modal,html[data-theme=dark] .tw,html[data-theme=dark] .tagcard,html[data-theme=dark] .login{background:var(--card)}
+html[data-theme=dark] .btn{background:#1d2a38;border-color:#33465a}
+html[data-theme=dark] .btn.p{background:var(--blue);border-color:var(--blue)}html[data-theme=dark] .btn.g{background:var(--green);border-color:var(--green)}html[data-theme=dark] .btn.d{background:var(--red);border-color:var(--red)}
+html[data-theme=dark] .pop a:hover,html[data-theme=dark] .pop button:hover,html[data-theme=dark] .btn:hover{background:#223244}
+html[data-theme=dark] .btn.p:hover{background:var(--blue2)}
+html[data-theme=dark] input,html[data-theme=dark] select,html[data-theme=dark] textarea{background:#101923;border-color:#33465a}
+html[data-theme=dark] .err{background:#3a1d1d!important}
+html[data-theme=dark] .dt th{background:#1f2c3a}html[data-theme=dark] .dt td,html[data-theme=dark] .ev{border-bottom-color:#243342}html[data-theme=dark] .dt tbody tr:hover{background:#1a2735}
+html[data-theme=dark] .journey li i{background:var(--card)}html[data-theme=dark] .sc .tr{background:#243342}
+html[data-theme=dark] .cmp td.ok{background:#12301f}html[data-theme=dark] .cmp td.no{background:#3a1d1d}
+html[data-theme=dark] .bagcard,html[data-theme=dark] .msg{background:#1a2531}
+html[data-theme=dark] .b{background:#2a3948;color:#cfd9e3}
+html[data-theme=dark] .b-OPEN,html[data-theme=dark] .b-PENDING{background:#17304f;color:#8ec1ff}
+html[data-theme=dark] .b-MATCHED,html[data-theme=dark] .b-POTENTIAL{background:#2b2147;color:#c3a8ff}
+html[data-theme=dark] .b-CONFIRMED,html[data-theme=dark] .b-FOUND,html[data-theme=dark] .b-UNMATCHED{background:#13362a;color:#7fdcab}
+html[data-theme=dark] .b-IN_TRANSIT,html[data-theme=dark] .b-OUT_FOR_DELIVERY,html[data-theme=dark] .b-DELAYED,html[data-theme=dark] .b-HIGH{background:#3d2f0e;color:#f3c562}
+html[data-theme=dark] .b-ARRIVED{background:#103a40;color:#7fd8e2}html[data-theme=dark] .b-DELIVERED{background:#16402a;color:#8be3b0}
+html[data-theme=dark] .b-CLOSED,html[data-theme=dark] .b-RETURNED,html[data-theme=dark] .b-CANCELLED,html[data-theme=dark] .b-LOW,html[data-theme=dark] .b-REJECTED,html[data-theme=dark] .b-NORMAL{background:#28323d;color:#aab6c2}
+html[data-theme=dark] .b-MISSING,html[data-theme=dark] .b-FAILED,html[data-theme=dark] .b-URGENT,html[data-theme=dark] .b-late{background:#451d1d;color:#ff9a9a}
+html[data-theme=dark] .b-DAMAGED{background:#432712;color:#f5a96a}
+html[data-theme=dark] .tabs button.on,html[data-theme=dark] .journey li.now b,html[data-theme=dark] .login h1{color:var(--text)}
+html[data-theme=dark] .red{color:#ff7b7b}html[data-theme=dark] details>summary{color:#6db3f2}
+html[data-theme=dark] #main a:not(.btn):not(.kpi){color:#6db3f2}
+html[data-theme=dark] .donut circle[stroke="#e5eaef"]{stroke:#2b3a4a}
+html[data-theme=dark] #at-menu{background:#16202b!important;color:#e6edf3!important;border-color:#33465a!important}
+html[data-theme=dark] #at-menu button,html[data-theme=dark] #at-menu label{background:#1d2a38;color:#e6edf3;border:1px solid #33465a;border-radius:4px;padding:4px 8px}
 """
 
 APP_JS = r"""const EN={'mk.tag':'Baggage tag','mk.color':'Colour','mk.type':'Bag type','mk.brand':'Brand','mk.desc':'Description','mk.airline':'Airline','mk.airport':'Airport','mk.date':'Flight date',
@@ -2682,12 +2712,12 @@ const applyDir=()=>{document.documentElement.dir=S.lang==='ar'?'rtl':'ltr';docum
 function setLang(l){S.lang=l;try{localStorage.setItem('at_lang',l)}catch(e){}applyDir();if(S.user){showApp();route();poll()}else showLogin()}
 function showLogin(msg){
   applyDir();S.user=null;clearInterval(S.pollTimer);
-  $('#root').innerHTML='<div class="loginwrap"><form class="login" id="lf"><div class="strip"><span>IAB TRACE</span><span>BAG-OPS</span></div><div class="in"><div><h1>IAB Trace</h1><p style="margin:2px 0 8px;font-size:14px;font-weight:500">made: by Ahmed yahya and zaatar ai</p><p>'+t('Baggage tracing & case management')+'</p></div>'+(msg?'<div class="b b-URGENT" style="white-space:normal;padding:6px 9px">'+esc(msg)+'</div>':'')+'<label class="f"><span>'+t('Username')+'</span><input name="username" autocomplete="username" required autofocus></label><label class="f"><span>'+t('Password')+'</span><input name="password" type="password" autocomplete="current-password" required></label><button class="btn p" style="justify-content:center">'+t('Sign in')+'</button></div><div class="ft"><span></span><button type="button" class="btn s" id="ll">'+(S.lang==='ar'?'English':'العربية')+'</button></div></form></div>';
+  $('#root').innerHTML='<div class="loginwrap"><form class="login" id="lf"><div class="strip"><span>IAB TRACE</span><span>BAG-OPS</span></div><div class="in"><div style="text-align:center"><h1>IAB Trace</h1><p style="margin:3px 0 6px;font-size:12px;font-weight:500">made: by Ahmed yahya and zaatar ai</p><p>'+t('Baggage tracing & case management')+'</p></div>'+(msg?'<div class="b b-URGENT" style="white-space:normal;padding:6px 9px">'+esc(msg)+'</div>':'')+'<label class="f"><span>'+t('Username')+'</span><input name="username" autocomplete="username" required autofocus></label><label class="f"><span>'+t('Password')+'</span><input name="password" type="password" autocomplete="current-password" required></label><button class="btn p" style="justify-content:center">'+t('Sign in')+'</button></div><div class="ft"><span></span><button type="button" class="btn s" id="ll">'+(S.lang==='ar'?'English':'العربية')+'</button></div></form></div>';
   $('#ll').onclick=()=>setLang(S.lang==='ar'?'en':'ar');
   $('#lf').onsubmit=e=>{e.preventDefault();const f=e.target;run(async()=>{const d=await api('POST','/api/login',{username:f.username.value,password:f.password.value});S.user=d.user;S.csrf=d.csrf;await start()},$('button.p',f),f)}}
 function showApp(){
   const u=S.user;
-  $('#root').innerHTML='<header id="top"><button class="tb" id="menu" aria-label="menu">'+ico('menu')+'</button><a class="logo" href="#/dashboard">'+ico('plane')+'IAB Trace</a><input id="qs" type="search" placeholder="'+esc(t('Search case, tag, passenger, flight…'))+'"><span class="sp"></span>'+(u.station?'<span class="chip hide">'+esc(u.station)+'</span>':'')+'<button class="tb" id="bell" aria-label="notifications">'+ico('bell')+'<span class="dot" hidden></span></button><button class="tb" id="lang">'+ico('globe')+(S.lang==='ar'?'EN':'عربي')+'</button><button class="tb" id="um">'+esc(u.full_name)+' ▾</button></header><div id="shell"><nav id="side">'+NAV.map(n=>n===null?'<div class="sep"></div>':(canAny(n[3])?'<a href="#/'+n[0]+'" data-r="'+n[0]+'">'+ico(n[1])+'<span>'+t(n[2])+'</span></a>':'')).join('')+'</nav><main id="main"></main></div>';
+  $('#root').innerHTML='<header id="top"><button class="tb" id="menu" aria-label="menu">'+ico('menu')+'</button><a class="logo" href="#/dashboard">'+ico('plane')+'<span class="lt">IAB Trace<small>made: by Ahmed yahya and zaatar ai</small></span></a><input id="qs" type="search" placeholder="'+esc(t('Search case, tag, passenger, flight…'))+'"><span class="sp"></span>'+(u.station?'<span class="chip hide">'+esc(u.station)+'</span>':'')+'<button class="tb" id="bell" aria-label="notifications">'+ico('bell')+'<span class="dot" hidden></span></button><button class="tb" id="lang">'+ico('globe')+(S.lang==='ar'?'EN':'عربي')+'</button><button class="tb" id="um">'+esc(u.full_name)+' ▾</button></header><div id="shell"><nav id="side">'+NAV.map(n=>n===null?'<div class="sep"></div>':(canAny(n[3])?'<a href="#/'+n[0]+'" data-r="'+n[0]+'">'+ico(n[1])+'<span>'+t(n[2])+'</span></a>':'')).join('')+'</nav><main id="main"></main></div>';
   $('#menu').onclick=()=>$('#side').classList.toggle('open');
   $('#lang').onclick=()=>setLang(S.lang==='ar'?'en':'ar');
   $('#qs').addEventListener('keydown',e=>{if(e.key==='Enter'&&e.target.value.trim()){go('/cases',{q:e.target.value.trim()});e.target.value=''}});
@@ -2938,7 +2968,7 @@ V.refdata=async function(){
 
 _HTML = """<!doctype html>
 <html lang="ar" dir="rtl"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light">
+<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark">
 <title>IAB Trace</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='5' fill='%2310253a'/%3E%3Cpath d='M3 16l8-2.7V8a2 2 0 0 1 4 0v5.3l6 2.7v2l-6-1.8v2.8l1.8 1.8v1l-3.8-.9-3.8.9v-1l1.8-1.8v-2.8L3 18z' fill='%23f5b301'/%3E%3C/svg%3E">
 <style>@@CSS@@</style></head>
